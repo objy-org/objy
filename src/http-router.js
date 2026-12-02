@@ -1,6 +1,42 @@
 import { isNdjsonContentType, parseNdjsonStream } from "./ndjson.js";
 
 export const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024;
+const REQUEST_URL = Symbol("requestUrl");
+
+export function requestUrl(req) {
+  const cached = req[REQUEST_URL];
+  if (cached && cached.raw === req.url) return cached.url;
+  try {
+    const url = new URL(req.url || "/", "http://localhost");
+    // Validate encoding without decoding separators before routing.
+    if (url.pathname.includes("%")) decodeURI(url.pathname);
+    req[REQUEST_URL] = { raw: req.url, url };
+    return url;
+  } catch {
+    throw Object.assign(new Error("invalid request URL"), { status: 400 });
+  }
+}
+
+export function guardRequest(handler, onError) {
+  return async (req, res) => {
+    try {
+      await handler(req, res);
+    } catch (err) {
+      try {
+        onError?.(err);
+      } catch {
+        // Logging must not break request isolation.
+      }
+      if (res.writableEnded || res.destroyed) return;
+      try {
+        if (res.headersSent) res.destroy();
+        else json(res, err?.status || 500, err?.body || { error: err?.message || "request failed" }, err?.headers || {});
+      } catch {
+        res.destroy();
+      }
+    }
+  };
+}
 
 export class HttpRouter {
   constructor({ maxBodyBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
@@ -34,7 +70,7 @@ export class HttpRouter {
   }
 
   async handle(req, res) {
-    const url = new URL(req.url, "http://localhost");
+    const url = requestUrl(req);
     req.path = url.pathname;
     req.query = url.searchParams;
     req.maxBodyBytes = this.maxBodyBytes;

@@ -111,8 +111,12 @@ export function canRead(user, object, collection = null, matches = matchesQuery)
   return can(user, "read", object, collection, matches);
 }
 
+export function canUpdateBefore(user, object, collection = null, matches = matchesQuery) {
+  return canRead(user, object, collection, matches) && can(user, "update", object, collection, matches);
+}
+
 export function canUpdate(user, before, after, collection = null, matchesBefore = matchesQuery) {
-  return can(user, "update", before, collection, matchesBefore) && can(user, "update", after, collection);
+  return canUpdateBefore(user, before, collection, matchesBefore) && can(user, "update", after, collection);
 }
 
 export function canDelete(user, object, collection = null, matches = matchesQuery) {

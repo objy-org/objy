@@ -1,3 +1,5 @@
+import { CAS_READ_HEADER, CAS_CONDITION_HEADER, OBJECT_VERSION_HEADER } from "./object-cas.js";
+
 /** Apply CORS before routing, including error responses and preflight requests. */
 export function createCorsHandler(config = false) {
   if (config === false || config == null) return () => false;
@@ -7,7 +9,7 @@ export function createCorsHandler(config = false) {
   }
   const allowed = new Set(origins);
   const methods = 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS';
-  const headers = ['authorization', 'content-type', 'prefer', ...(config.headers || []).map(name => name.toLowerCase())];
+  const headers = ['authorization', 'content-type', 'prefer', CAS_READ_HEADER, CAS_CONDITION_HEADER, ...(config.headers || []).map(name => name.toLowerCase())];
   return (req, res) => {
     const origin = req.headers.origin;
     if (!origin) return false;
@@ -15,7 +17,7 @@ export function createCorsHandler(config = false) {
     const accepted = allowed.has('*') || allowed.has(origin);
     if (accepted) {
       res.setHeader('access-control-allow-origin', allowed.has('*') ? '*' : origin);
-      res.setHeader('access-control-expose-headers', 'ETag, Link, Retry-After, Content-Disposition');
+      res.setHeader('access-control-expose-headers', `ETag, Link, Retry-After, Content-Disposition, ${OBJECT_VERSION_HEADER}`);
     }
     if (req.method !== 'OPTIONS') return false;
     const requested = String(req.headers['access-control-request-headers'] || '').toLowerCase().split(',').map(name => name.trim()).filter(Boolean);

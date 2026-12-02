@@ -23,6 +23,7 @@ const node = new CRDTNode({
   url: config.node.url,
   retainOps: config.node.retainOps,
   syncBatchSize: config.node.syncBatchSize,
+  writeMode: config.cluster.writeMode,
   storage: { ...config.storage, compression: nodeCompression, readHeapUsageRatio },
   vector: config.vector,
 });

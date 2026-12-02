@@ -9,13 +9,16 @@ import {
   writeBlobResponse,
 } from "../files.js";
 import { createObjectId } from "../object-id.js";
+import { objectCasRequest, objectVersionHeaders } from "../object-cas.js";
 import { applyPatchToObject, patchUnsetsPath } from "../patch.js";
 import {
   assertAccountWriteAllowed,
+  can,
   canCreate,
   canDelete,
   canRead,
   canUpdate,
+  canUpdateBefore,
   isPermissionBypass,
   mergeReadPermissionQuery,
   permissionError,
@@ -56,7 +59,7 @@ export function createPublicObjectInterface() {
   return {
     name: "public-object",
     register(router, { node, lifecycle, auth, routing, durability, memoryGuard, restoreStatus, replicationScheduler, files, imports, objectHooks }) {
-      const secure = secureRoute(auth, lifecycle, routing);
+      const secure = secureRoute(auth, lifecycle, routing, node);
       const admin = administrationRoute(secure, lifecycle, routing, node, auth, memoryGuard);
       const globalAdmin = (databaseOf, handler) => admin(databaseOf, handler, true);
       const importLimits = normalizeImportConfig(imports);
@@ -124,7 +127,7 @@ export function createPublicObjectInterface() {
           if (adminUser) {
             await assertCanCreateDatabaseAdmin({ req, routing, database: name, adminUser });
             const written = await routedWriteMany({
-              req,
+              req: routing.subrequest(req),
               routing,
               auth,
               node,
@@ -262,7 +265,7 @@ export function createPublicObjectInterface() {
             req, node, routing, auth, objectHooks, operation: "read", variant: "query", input: { query },
           }, ({ query: hookedQuery }) => {
             if (!isPlainObject(hookedQuery)) throw httpError(400, "search body must be a JSON object");
-            return executeCollectionQuery(req, { node, routing, query: hookedQuery });
+            return executeCollectionQuery(req, { node, auth, routing, query: hookedQuery });
           });
           jsonWithQueryPath(
             res,
@@ -288,7 +291,7 @@ export function createPublicObjectInterface() {
             req, node, routing, auth, objectHooks, operation: "read", variant: "query", input: { query },
           }, ({ query: hookedQuery }) => {
             if (!isPlainObject(hookedQuery)) throw httpError(400, "q must be a JSON object");
-            return executeCollectionQuery(req, { node, routing, query: hookedQuery });
+            return executeCollectionQuery(req, { node, auth, routing, query: hookedQuery });
           });
           jsonWithQueryPath(
             res,
@@ -334,14 +337,16 @@ export function createPublicObjectInterface() {
                 object: physical,
                 refDepth,
               });
-              return { status: 200, body: object };
+              return { status: 200, body: object, headers: objectVersionHeaders(req, remote.headers) };
             }
 
             const object = node.get(req.params.database, req.params.collection, req.params.id);
             if (!object) return { status: 404, body: { error: "not found" } };
             assertReadAllowed(req, object);
+            if (req.cas) req.cas.version = node.objectVersion(req.params.database, req.params.collection, req.params.id);
             return {
               status: 200,
+              headers: objectVersionHeaders(req),
               body: await expandObjectForRead({
                 req,
                 node,
@@ -353,11 +358,11 @@ export function createPublicObjectInterface() {
             };
           });
           if (result.status !== 200) return json(res, result.status, result.body, result.headers || {});
-          json(res, 200, auth.redactObject(req.params.database, req.params.collection, result.body));
+          json(res, 200, auth.redactObject(req.params.database, req.params.collection, result.body), result.headers || {});
         } catch (err) {
           return json(res, err.status || 400, err.body || errorBody(err), err.headers || {});
         }
-      }));
+      }, true));
 
       router.get("/api/:database/:collection/object/:id/blob", secure(async (req, res) => {
         if (!files) return json(res, 404, { error: "file storage is not configured" });
@@ -420,7 +425,7 @@ export function createPublicObjectInterface() {
           }
           const safeRows = auth.redactObjects(req.params.database, req.params.collection, result.items);
           json(res, 201, writeResponse(req, auth, result,
-            isBulk ? { inserted: safeRows.length, items: safeRows } : safeRows[0]));
+            isBulk ? { inserted: result.inserted, items: safeRows } : safeRows[0] || { inserted: result.inserted }));
         } catch (err) {
           return json(res, err.status || 400, err.body || errorBody(err), err.headers || {});
         }
@@ -575,18 +580,9 @@ export function createPublicObjectInterface() {
                 objectPath(req.params.database, req.params.collection, req.params.id),
                 { method: "PUT", body: object, query: refDepthQuery(0) },
               );
-              if (!ok(remote.status)) return { status: remote.status, body: remote.body, headers: remote.headers };
-              return {
-                status: remote.status,
-                body: await expandObjectForRead({
-                  req,
-                  node,
-                  routing,
-                  database: req.params.database,
-                  object: stripReferenceObjects(remote.body),
-                  refDepth,
-                }),
-              };
+              if (!ok(remote.status) || !Object.hasOwn(remote.body || {}, "_id")) return remote;
+              return objectWriteResult({ req, node, routing, object: stripReferenceObjects(remote.body),
+                refDepth, status: remote.status, resultKey: "replaced", headers: remote.headers });
             }
             const input = await auth.hashWritePasswords([object]);
             const before = await applyLocalWrite(req, node, durability, () => {
@@ -596,31 +592,21 @@ export function createPublicObjectInterface() {
               const existing = assertUpsertAllowed(req, node, req.params.database, req.params.collection, [preparedObject], { partial: false });
               assertMemoryGuardAcceptsWrites(memoryGuard);
               const before = files ? fileObjects(existing, [req.params.id])[0] : null;
-              node.replace(req.params.database, req.params.collection, req.params.id, preparedObject);
+              node.replace(req.params.database, req.params.collection, req.params.id, preparedObject, req.cas?.conditions);
               return before;
             });
             await afterLocalWrite(durability);
-            const written = node.get(req.params.database, req.params.collection, req.params.id) || { _id: req.params.id };
+            const written = req.cas?.object || node.get(req.params.database, req.params.collection, req.params.id) || { _id: req.params.id };
             await deleteRemovedFiles(files, req.params.database, req.params.collection, [before], [written]);
-            return {
-              status: 200,
-              body: await expandObjectForRead({
-                req,
-                node,
-                routing,
-                database: req.params.database,
-                object: written,
-                refDepth,
-              }),
-            };
+            return objectWriteResult({ req, node, routing, object: written, refDepth, resultKey: "replaced" });
           });
           if (!ok(result.status)) return json(res, result.status, result.body, result.headers || {});
           json(res, result.status, writeResponse(req, auth, result,
-            auth.redactObject(req.params.database, req.params.collection, result.body)));
+            auth.redactObject(req.params.database, req.params.collection, result.body)), result.headers || {});
         } catch (err) {
           json(res, err.status || 400, err.body || errorBody(err), err.headers || {});
         }
-      }));
+      }, true));
 
       router.patch("/api/:database/:collection/object/:id", secure(async (req, res) => {
         if (rejectIfReadOnlyDatabaseWrite(res, req.params.database)) return;
@@ -649,69 +635,38 @@ export function createPublicObjectInterface() {
                 objectPath(req.params.database, req.params.collection, req.params.id),
                 { method: "PATCH", body: withoutObjectId(patch), query: refDepthQuery(0) },
               );
-              if (!ok(remote.status)) return { status: remote.status, body: remote.body, headers: remote.headers };
-              return {
-                status: remote.status,
-                body: await expandObjectForRead({
-                  req,
-                  node,
-                  routing,
-                  database: req.params.database,
-                  object: stripReferenceObjects(remote.body),
-                  refDepth,
-                }),
-              };
+              if (!ok(remote.status) || !Object.hasOwn(remote.body || {}, "_id")) return remote;
+              return objectWriteResult({ req, node, routing, object: stripReferenceObjects(remote.body),
+                refDepth, status: remote.status, resultKey: "updated", headers: remote.headers });
             }
             const [hashedPatch] = await auth.hashWritePasswords([patch], { patch: true });
             const applied = await applyLocalWrite(req, node, durability, () => {
-              const existing = existingWriteState(node, req.params.database, req.params.collection);
-              const patchedObject = compilePatchedObject({
-                node,
-                database: req.params.database,
-                collection: req.params.collection,
-                id: req.params.id,
-                patch: withoutObjectId(hashedPatch),
-                files,
-                existing,
-              });
-              if (!patchedObject) return null;
-              const [prepared] = auth.prepareWriteObjects(
-                req.params.database,
-                req.params.collection,
-                [patchedObject],
-                { partial: true },
-              );
-              const preparedObject = normalizeFileObject(files, req.params.database, req.params.collection, prepared);
+              const { prepared, existing } = preparePatchGroup(req, node, auth, files,
+                req.params.database, req.params.collection, [hashedPatch]);
+              if (!prepared.length) {
+                if (req.cas) node.assertObjectVersions(req.cas.conditions);
+                return null;
+              }
+              const [preparedObject] = prepared;
               assertImportWriteAccepts({ req, imports: importLimits, durability, objects: [preparedObject] });
-              assertUpdateAllowed(req, node, req.params.database, req.params.collection, [preparedObject], existing);
               assertMemoryGuardAcceptsWrites(memoryGuard);
               const before = files ? fileObjects(existing, [req.params.id])[0] : null;
-              node.replace(req.params.database, req.params.collection, req.params.id, preparedObject);
+              node.replace(req.params.database, req.params.collection, req.params.id, preparedObject, req.cas?.conditions);
               return { before };
             });
             if (!applied) return { status: 404, body: { error: "not found" } };
             await afterLocalWrite(durability);
-            const written = node.get(req.params.database, req.params.collection, req.params.id) || { _id: req.params.id };
+            const written = req.cas?.object || node.get(req.params.database, req.params.collection, req.params.id) || { _id: req.params.id };
             await deleteRemovedFiles(files, req.params.database, req.params.collection, [applied.before], [written]);
-            return {
-              status: 200,
-              body: await expandObjectForRead({
-                req,
-                node,
-                routing,
-                database: req.params.database,
-                object: written,
-                refDepth,
-              }),
-            };
+            return objectWriteResult({ req, node, routing, object: written, refDepth, resultKey: "updated" });
           });
           if (!ok(result.status)) return json(res, result.status, result.body, result.headers || {});
           json(res, result.status, writeResponse(req, auth, result,
-            auth.redactObject(req.params.database, req.params.collection, result.body)));
+            auth.redactObject(req.params.database, req.params.collection, result.body)), result.headers || {});
         } catch (err) {
           json(res, err.status || 400, err.body || errorBody(err), err.headers || {});
         }
-      }));
+      }, true));
 
       router.delete("/api/:database/:collection/object/:id", secure(async (req, res) => {
         if (rejectIfReadOnlyDatabaseWrite(res, req.params.database)) return;
@@ -738,10 +693,13 @@ export function createPublicObjectInterface() {
             }
             const applied = await applyLocalWrite(req, node, durability, () => {
               const existing = existingWriteState(node, req.params.database, req.params.collection);
-              if (!existing.has(req.params.id)) return null;
+              if (!existing.has(req.params.id)) {
+                if (req.cas) node.assertObjectVersions(req.cas.conditions);
+                return null;
+              }
               assertDeleteAllowed(req, [req.params.id], req.params.database, existing);
               const before = files ? fileObjects(existing, [req.params.id]) : [];
-              return node.remove(req.params.database, req.params.collection, req.params.id) ? { before } : null;
+              return node.remove(req.params.database, req.params.collection, req.params.id, req.cas?.conditions) ? { before } : null;
             });
             if (!applied) return { status: 404, body: { error: "not found" } };
             await afterLocalWrite(durability);
@@ -753,7 +711,7 @@ export function createPublicObjectInterface() {
         } catch (err) {
           return json(res, err.status || 400, err.body || errorBody(err), err.headers || {});
         }
-      }));
+      }, true));
     },
   };
 }
@@ -789,6 +747,7 @@ function writeResponse(req, auth, result, ordinaryBody) {
 }
 
 function createHookLookup(req, node, routing, auth) {
+  if (req.cas) req = routing.subrequest(req);
   const database = req.params.database;
   const find = async (collection, criteria = {}, options = {}) => {
     if (typeof collection !== "string" || !collection) throw httpError(400, "lookup collection is required");
@@ -815,7 +774,10 @@ function createHookLookup(req, node, routing, auth) {
 }
 
 function publicQueryResult(req, auth, database, collection, result) {
-  if (!result.objectRows) return result.body;
+  if (!result.objectRows) {
+    auth.assertAggregateResultReadable(result.body);
+    return result.body;
+  }
   return auth.redactObjects(database, collection, result.body || []);
 }
 
@@ -896,18 +858,9 @@ async function multipartCreateObject({ req, res, node, auth, routing, durability
             query: refDepthQuery(0),
           },
         );
-        if (!ok(remote.status)) return { status: remote.status, body: remote.body, headers: remote.headers };
-        return {
-          status: remote.status,
-          body: await expandObjectForRead({
-            req,
-            node,
-            routing,
-            database: req.params.database,
-            object: stripReferenceObjects(remote.body),
-            refDepth: refDepthParam(req),
-          }),
-        };
+        if (!ok(remote.status) || !Object.hasOwn(remote.body || {}, "_id")) return remote;
+        return objectWriteResult({ req, node, routing, object: stripReferenceObjects(remote.body),
+          refDepth: refDepthParam(req), status: remote.status, resultKey: "inserted" });
       }
 
       if (node.has(req.params.database, req.params.collection, hookedItem._id)) {
@@ -926,17 +879,8 @@ async function multipartCreateObject({ req, res, node, auth, routing, durability
           return node.insertMany(req.params.database, req.params.collection, [prepared]);
         }, hookedFile.body.length));
       await afterLocalWrite(durability);
-      return {
-        status: 201,
-        body: await expandObjectForRead({
-          req,
-          node,
-          routing,
-          database: req.params.database,
-          object: stripReferenceObjects(row),
-          refDepth: refDepthParam(req),
-        }),
-      };
+      return objectWriteResult({ req, node, routing, object: stripReferenceObjects(row),
+        refDepth: refDepthParam(req), status: 201, resultKey: "inserted" });
     });
     if (!ok(result.status)) return json(res, result.status, result.body, result.headers || {});
     return json(res, result.status, writeResponse(req, auth, result,
@@ -983,18 +927,9 @@ async function multipartReplaceObject({ req, res, node, auth, routing, durabilit
             query: refDepthQuery(0),
           },
         );
-        if (!ok(remote.status)) return { status: remote.status, body: remote.body, headers: remote.headers };
-        return {
-          status: remote.status,
-          body: await expandObjectForRead({
-            req,
-            node,
-            routing,
-            database: req.params.database,
-            object: stripReferenceObjects(remote.body),
-            refDepth: refDepthParam(req),
-          }),
-        };
+        if (!ok(remote.status) || !Object.hasOwn(remote.body || {}, "_id")) return remote;
+        return objectWriteResult({ req, node, routing, object: stripReferenceObjects(remote.body),
+          refDepth: refDepthParam(req), status: remote.status, resultKey: "replaced", headers: remote.headers });
       }
 
       const objectWithFile = files.attach(req.params.database, req.params.collection, hookedItem, hookedFile);
@@ -1008,27 +943,18 @@ async function multipartReplaceObject({ req, res, node, auth, routing, durabilit
           const existing = assertUpsertAllowed(req, node, req.params.database, req.params.collection, [current], { partial: false });
           assertMemoryGuardAcceptsWrites(memoryGuard);
           const before = fileObjects(existing, [req.params.id])[0];
-          node.replace(req.params.database, req.params.collection, req.params.id, current);
+          node.replace(req.params.database, req.params.collection, req.params.id, current, req.cas?.conditions);
           return before;
         }, hookedFile.body.length));
       await afterLocalWrite(durability);
-      const row = node.get(req.params.database, req.params.collection, req.params.id) || { _id: req.params.id };
+      const row = req.cas?.object || node.get(req.params.database, req.params.collection, req.params.id) || { _id: req.params.id };
       await deleteRemovedFiles(files, req.params.database, req.params.collection, [before], [row]);
-      return {
-        status: 200,
-        body: await expandObjectForRead({
-          req,
-          node,
-          routing,
-          database: req.params.database,
-          object: stripReferenceObjects(row),
-          refDepth: refDepthParam(req),
-        }),
-      };
+      return objectWriteResult({ req, node, routing, object: stripReferenceObjects(row),
+        refDepth: refDepthParam(req), resultKey: "replaced" });
     });
     if (!ok(result.status)) return json(res, result.status, result.body, result.headers || {});
     return json(res, result.status, writeResponse(req, auth, result,
-      auth.redactObject(req.params.database, req.params.collection, result.body)));
+      auth.redactObject(req.params.database, req.params.collection, result.body)), result.headers || {});
   } catch (err) {
     return json(res, err.status || 400, err.body || errorBody(err), err.headers || {});
   }
@@ -1065,7 +991,7 @@ async function readableObjectForFile({ req, node, routing }) {
   return fileObjects(existing, [req.params.id])[0];
 }
 
-async function executeCollectionQuery(req, { node, routing, query }) {
+async function executeCollectionQuery(req, { node, auth, routing, query }) {
   const { criteria, controls } = splitQueryControls(query);
   const database = req.params.database;
   const collection = req.params.collection;
@@ -1078,6 +1004,7 @@ async function executeCollectionQuery(req, { node, routing, query }) {
     if (controls.$vector !== undefined) {
       throw httpError(400, "$aggregate and $vector are mutually exclusive");
     }
+    auth.assertAggregateReadable(controls.$aggregate);
     const queryDepth = referenceDepthForQuery(securedCriteria);
     const aggregateDepth = referenceDepthForAggregateSpec(controls.$aggregate);
     if (queryDepth > 0 || aggregateDepth > 0) {
@@ -1090,7 +1017,7 @@ async function executeCollectionQuery(req, { node, routing, query }) {
         criteria: securedCriteria,
         options: { refDepth: Math.max(queryDepth, aggregateDepth) },
       });
-      return { body: aggregateRows(rows.rows, controls.$aggregate), path: aggregateReferencePath(rows.path) };
+      return { body: aggregateRows(rows.rows, controls.$aggregate, auth.readAggregateValue), path: aggregateReferencePath(rows.path) };
     }
     const result = await routing.aggregate(req, database, collection, securedCriteria, controls.$aggregate);
     return { body: result.rows, path: result.path };
@@ -1615,23 +1542,25 @@ async function routedPatchMany({
 }
 
 function preparePatchGroup(req, node, auth, files, database, collection, items) {
+  // Source checks, patch preparation and result checks share one synchronous commit step.
   const existing = existingWriteState(node, database, collection);
   const compiled = [], missing = [];
   for (const { _id, ...patch } of items) {
-    const patched = compilePatchedObject({ node, database, collection, id: _id, patch, existing });
+    const patched = compilePatchedObject({ req, node, database, collection, id: _id, patch, existing });
     if (patched) compiled.push(patched);
     else missing.push(String(_id));
   }
   const prepared = normalizeFileObjects(files, database, collection,
     auth.prepareWriteObjects(database, collection, compiled, { partial: true }));
-  assertUpdateAllowed(req, node, database, collection, prepared, existing);
+  assertUpdateResultAllowed(req, database, collection, prepared, existing);
   return { prepared, existing, missing };
 }
 
-function compilePatchedObject({ node, database, collection, id, patch, existing }) {
+function compilePatchedObject({ req, node, database, collection, id, patch, existing }) {
   const objectId = String(id);
-  const current = existing ? existing.get(objectId) : node.get(database, collection, objectId);
-  if (!current) return null;
+  if (!existing.has(objectId)) return null;
+  if (!canUpdateBefore(permissionUser(req), objectId, collection, existing.matches)) throw permissionError("update", objectId);
+  const current = existing.get(objectId);
   const next = applyPatchToObject(current, patch);
   const vectorField = collectionVectorField(node, database, collection);
   if (vectorField && patchUnsetsPath(patch, vectorField)) next[vectorField] = null;
@@ -1798,6 +1727,14 @@ async function expandObjectsForRead({ req, node, routing, database, collection, 
   return out;
 }
 
+async function objectWriteResult({ req, node, routing, object, refDepth, resultKey, status = 200, headers }) {
+  const [readable] = await expandObjectsForRead({
+    req, node, routing, database: req.params.database, collection: req.params.collection,
+    objects: [object], refDepth,
+  });
+  return { status, body: readable || { [resultKey]: 1 }, headers: objectVersionHeaders(req, headers) };
+}
+
 function createReferenceResolver({ req, node, routing, effective = false }) {
   const cache = new Map();
   return async (database, collection, id) => {
@@ -1820,7 +1757,7 @@ async function resolveReferencedObject({ req, node, routing, database, collectio
     return object && effective ? node.materializeRead(database, collection, object) : object;
   }
 
-  const remote = await routing.forwardToObject(req, database, collection, id, objectPath(database, collection, id), {
+  const remote = await routing.forwardToObject(req.cas ? routing.subrequest(req) : req, database, collection, id, objectPath(database, collection, id), {
     method: "GET",
     query: refDepthQuery(0),
     retryStatuses: [404, 409, 503],
@@ -1898,11 +1835,11 @@ function assertUpsertAllowed(req, node, database, collection, objects = [], { pa
   return existing;
 }
 
-function assertUpdateAllowed(req, node, database, collection, objects = [], existing = existingWriteState(node, database, collection)) {
+function assertUpdateResultAllowed(req, database, collection, objects, existing) {
   assertDatabaseWritable(database);
   const user = permissionUser(req);
   for (const object of objects || []) {
-    if (!existing.has(object._id) || !canUpdate(user, String(object._id), object, collection, existing.matches)) throw permissionError("update", object?._id);
+    if (!can(user, "update", object, collection)) throw permissionError("update", object?._id);
     assertAccountWriteAllowed(req.auth?.claims, database, collection, object._id,
       (field) => existing.field(object._id, field), object);
   }
@@ -2035,7 +1972,12 @@ function applyLocalWrite(req, node, durability, apply, bytes = req._batchBytes ?
   const execute = (waited) => {
     req.operationSignal?.throwIfAborted();
     if (req.params.database) node.lifecycle?.assert(req.params.database, req.params.collection);
-    return apply(waited);
+    const result = apply(waited);
+    if (req.cas && req.method !== "DELETE") {
+      req.cas.object = node.get(req.params.database, req.params.collection, req.params.id);
+      req.cas.version = node.objectVersion(req.params.database, req.params.collection, req.params.id);
+    }
+    return result;
   };
   return durability.withCapacity
     ? durability.withCapacity(execute, { signal: req.operationSignal, bytes })
@@ -2342,10 +2284,12 @@ function normalizeQueryPath(path) {
   return value.length ? value : null;
 }
 
-function secureRoute(auth, lifecycle, routing) {
-  return (handler) => async (req, res) => {
+function secureRoute(auth, lifecycle, routing, node) {
+  return (handler, cas = false) => async (req, res) => {
     const result = auth.authenticateRequest(req);
     if (!result.ok) return json(res, result.status, { error: result.error, code: result.code, operationStarted: false });
+    req.cas = objectCasRequest(req, node, cas);
+    if (req.cas) res.setHeader("cache-control", "no-store");
     if (req.method !== "GET") requestAbortSignal(req, res);
     res.operationStarted = true;
     return lifecycle.runRequest(req, routing.isForwarded(req), () => handler(req, res));

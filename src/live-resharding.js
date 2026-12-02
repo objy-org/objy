@@ -7,6 +7,7 @@ import { isPrimary, primaryFor } from "./primary-state.js";
 import { shardMapFromHttp } from "./interfaces/cluster.js";
 import { CLUSTER_SECRET_HEADER, clusterSecretMatches } from "./cluster-secret.js";
 import { NDJSON_CONTENT_TYPE, isNdjsonContentType, parseNdjsonBatches } from "./ndjson.js";
+import { requestUrl } from "./http-router.js";
 
 export const TOPOLOGY_HEADER = "x-objydb-topology";
 const PATH = "/cluster/migration";
@@ -90,7 +91,7 @@ export class LiveResharding {
   }
 
   request(req, action) {
-    const path = new URL(req.url || "/", "http://localhost").pathname;
+    const path = requestUrl(req).pathname;
     if (!path.startsWith("/api/") || path === "/api/config") return action();
     const streaming = isNdjsonContentType(req.headers["content-type"]);
     const forwarded = req.headers["x-objydb-forwarded"] === "1" && clusterSecretMatches(req.headers[CLUSTER_SECRET_HEADER], this.secret);

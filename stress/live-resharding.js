@@ -9,6 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { S3ObjectStorage } from "../src/object-storage.js";
 import { ndjsonReadable } from "../src/ndjson.js";
+import { CAS_READ_HEADER, CAS_CONDITION_HEADER, OBJECT_VERSION_HEADER } from "../src/object-cas.js";
 import { mixedLoad } from "./live-load.js";
 
 const args = new Map(process.argv.slice(2).map((arg) => arg.replace(/^--/, "").split("=")));
@@ -20,6 +21,9 @@ const mixed = args.get("mixed") === "true";
 const fault = args.get("fault") || "destination";
 const writerRouting = args.get("writer-routing") || "stable";
 const profile = args.get("profile") || "mixed";
+const writeMode = args.get("write-mode") || "multiwriter";
+const cas = args.get("cas") === "true";
+if (cas && writeMode !== "primary") throw new Error("--cas=true requires --write-mode=primary");
 const root = resolve(new URL("..", import.meta.url).pathname);
 const dir = await mkdtemp(join(tmpdir(), "objy-live-stress-"));
 const name = `objy-live-test-${randomUUID().slice(0, 8)}`;
@@ -27,7 +31,7 @@ const secret = randomUUID();
 const httpHeaders = { "content-type": "application/json", "x-objydb-cluster-secret": secret };
 const processes = [];
 const urls = [];
-const report = { count, copies, payloadBytes, failure, mixed, fault, writerRouting, profile, phases: {}, samples: [], directory: dir };
+const report = { count, copies, payloadBytes, failure, mixed, fault, writerRouting, profile, writeMode, phases: {}, samples: [], directory: dir };
 let load;
 let migrationLabel = "grow";
 let wantedMap;
@@ -56,7 +60,7 @@ try {
   await retry(() => storage.ensureBucket());
   const config = {
     node: { retainOps: 256, syncBatchSize: 5000 }, server: { port: 0 }, auth: { enabled: false },
-    cluster: { secret, syncMs: 2500, forwardTimeoutMs: 60_000, shardMap: desired(2),
+    cluster: { secret, writeMode, syncMs: 2500, forwardTimeoutMs: 60_000, shardMap: desired(2),
       shardMapStore: { mode: "s3", prefix: "stress" } },
     persistence: { mode: "s3", prefix: "stress", s3, flushMs: 5000, snapshotMs: Number(args.get("snapshot-ms") || 0),
       ack: "localWal", localWal: { mode: "on", dir: join(dir, "wal") } },
@@ -85,6 +89,7 @@ try {
     }
   });
   await retry(() => verify(count));
+  if (cas) await verifyCas("initial");
   report.before = await stats();
   if (mixed) {
     load = mixedLoad({ count, call, stream, objectAt, nodes: urls.length, writerRouting, profile });
@@ -145,12 +150,14 @@ try {
     await retry(() => load.verify());
   }
   await retry(() => verify(count, changed));
+  if (cas) await verifyCas("after-grow");
   report.after = await stats();
   await timed("crashRestart", async () => {
     for (let i = 0; i < processes.length; i++) await kill(i);
     for (let i = 0; i < processes.length; i++) await start(i, configPath);
   });
   await retry(() => verify(count, changed));
+  if (cas) await verifyCas("after-crash");
   if (load) { await indexesReady("after-crash"); await retry(() => load.verify()); load.start("before-shrink"); await sleep(2000); }
   await timed("shrink", async () => {
     migrationLabel = "shrink";
@@ -165,6 +172,7 @@ try {
     await retry(() => load.verify());
   }
   await retry(() => verify(count, changed));
+  if (cas) await verifyCas("after-shrink");
   report.final = await stats();
   report.latency = summarize(report.samples);
   if (load) report.load = load.snapshot();
@@ -257,6 +265,27 @@ async function call(index, method, path, body, observe) {
   if (!response.ok) throw Object.assign(new Error(`${method} ${path}: ${response.status} ${text}`), { status: response.status });
   return result;
 }
+async function verifyCas(phase) {
+  const path = "/api/stress/items/object/object-0";
+  const response = await fetch(urls.at(-1) + path, { headers: { ...httpHeaders, [CAS_READ_HEADER]: "1" },
+    signal: AbortSignal.timeout(120_000) });
+  assert.equal(response.status, 200);
+  const object = await response.json();
+  const version = response.headers.get(OBJECT_VERSION_HEADER);
+  assert.match(version, /^[A-Za-z0-9_-]{43}$/);
+  const statuses = await Promise.all(urls.map(async (url) => {
+    const written = await fetch(url + path, { method: "PATCH",
+      headers: { ...httpHeaders, [CAS_CONDITION_HEADER]: version },
+      body: JSON.stringify({ $set: { score: object.score } }), signal: AbortSignal.timeout(120_000) });
+    await written.arrayBuffer();
+    return written.status;
+  }));
+  assert.equal(statuses.filter((status) => status === 200).length, 1, JSON.stringify(statuses));
+  assert.equal(statuses.filter((status) => status === 412).length, urls.length - 1, JSON.stringify(statuses));
+  assert.equal((await call(0, "GET", path)).score, object.score);
+  (report.cas ||= []).push({ phase, statuses });
+}
+
 async function stream(index, method, rows, observe) {
   const response = await fetch(`${urls[index]}/api/stress/items/object`, { method,
     headers: { ...httpHeaders, "content-type": "application/x-ndjson", prefer: "return=minimal" },

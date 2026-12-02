@@ -8,10 +8,15 @@ const SUFFIX = ".publications/";
 const RECORD = /^(\d{16})-(\d{16})-[\w-]+\.json$/;
 export const CLUSTER_ADMINISTRATION = Symbol("cluster administration");
 
+export function normalizeWriteMode(value = "multiwriter") {
+  if (value !== "multiwriter" && value !== "primary") throw new Error("cluster.writeMode must be multiwriter or primary");
+  return value;
+}
+
 export function primaryFor(node, database) {
   const shards = node.shardMap.shardsForCollection();
   const shard = database === undefined ? shards[0] : node.shardMap.shardForObject("", "", database);
-  return node.peersForShard(shard)[0] || null;
+  return node.shardMap.primaryFor(shard);
 }
 
 export function isPrimary(node, database) {

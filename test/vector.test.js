@@ -4,6 +4,57 @@ import { CRDTNode, localPeer } from "../src/crdt.js";
 import { MemoryObjectStorage } from "../src/object-storage.js";
 import { PersistenceManager } from "../src/persistence.js";
 import { HNSWIndex } from "../src/hnsw.js";
+import { Store } from "../src/store.js";
+
+for (const [name, vector, field] of [
+  ["default", undefined, "_vec"], ["custom", { field: "embedding" }, "embedding"], ["disabled", false, null],
+]) test(`write preparation is read-only and preserves ${name} vector behavior`, (t) => {
+  const store = new Store({ vector });
+  const node = new CRDTNode({ id: "prepare-vectors", writeMode: "primary", vector });
+  t.after(() => { store.dispose(); node.db.dispose(); });
+  const value = { title: "new", [field || "_vec"]: field ? [1, 0] : "ordinary value" };
+  assert.equal(store.preserveVector("app", "docs", "doc", value), value);
+  assert.equal(store.validateWriteValue("app", "docs", value), value);
+  if (field) {
+    for (const invalid of [[], [1, "invalid"], [Infinity]]) {
+      assert.throws(() => store.validateWriteValue("app", "docs", { [field]: invalid }), /must be an array of finite numbers/);
+    }
+    assert.deepEqual(store.validateWriteValue("app", "docs", { [field]: null }), { [field]: null });
+    assert.throws(() => node.replaceManyCount("invalid", "docs", [
+      { _id: "valid", [field]: [1, 0] }, { _id: "invalid", [field]: [] },
+    ]), /must be an array of finite numbers/);
+    assert.equal(node.db.getCollection("invalid", "docs"), null);
+    assert.deepEqual(node.listDatabases(), []);
+    assert.equal(node.seq, 0);
+  }
+  assert.equal(store.dbs.size, 0);
+  for (const [database, collection] of [["missing", "docs"], ["app", "missing"]]) {
+    node.createCollection("app", "docs");
+    const before = node.listDatabases();
+    for (const write of [node.replaceManyCount.bind(node), node.updateMany.bind(node)]) {
+      assert.throws(() => write(database, collection, [{ ...value, _id: "doc" }], [
+        { database, collection, id: "doc", version: "a".repeat(43) },
+      ]), { status: 412 });
+      assert.deepEqual(node.listDatabases(), before);
+      assert.deepEqual(node.listCollections("app"), ["docs"]);
+      assert.equal(node.db.getCollection(database, collection), null);
+      assert.equal(node.seq, 0);
+    }
+  }
+  assert.equal(node.replaceManyCount("upsert", "docs", [{ ...value, _id: "doc" }]), 1);
+  assert.deepEqual(node.get("upsert", "docs", "doc"), field ? { _id: "doc", title: "new" } : { _id: "doc", ...value });
+  assert.deepEqual(node.getVector("upsert", "docs", "doc"), field ? [1, 0] : null);
+  node.updateMany("upsert", "docs", [{ _id: "doc", title: "changed" }]);
+  assert.deepEqual(node.getVector("upsert", "docs", "doc"), field ? [1, 0] : null);
+  if (field) {
+    const seq = node.seq;
+    assert.throws(() => node.replace("upsert", "docs", "doc", { [field]: [] }), /must be an array of finite numbers/);
+    assert.equal(node.seq, seq);
+    assert.deepEqual(node.getVector("upsert", "docs", "doc"), [1, 0]);
+    node.replace("upsert", "docs", "doc", { [field]: null });
+    assert.equal(node.getVector("upsert", "docs", "doc"), null);
+  }
+});
 
 test("vectors are stored outside returned objects and searched through warmed HNSW", async () => {
   const node = new CRDTNode({ id: "vector-node" });

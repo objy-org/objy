@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { CRDTNode } from "../src/crdt.js";
+import { AuthService } from "../src/auth.js";
 import { startServer, createObjectHookRegistry, shardMapFromHttp } from "../src/server.js";
 import { PersistenceManager } from "../src/persistence.js";
 import { MemoryObjectStorage } from "../src/object-storage.js";
@@ -14,6 +15,45 @@ import { FileService } from "../src/files.js";
 const { hashPassword, verifyPassword, parsePasswordHash } = createRequire(import.meta.url)("../src/lib/crypto.cjs");
 const LEGACY_PASSWORD = "correct horse battery staple";
 const LEGACY_HASH = "pbkdf2$sha256$10000$00112233445566778899aabbccddeeff$12692e36cf3996532fc79e05b0a662c0a2e7e257ef8d8eeeb30c31bb30a29747";
+
+test("primary mode bootstraps and upgrades credentials only on the writer through any API node", async (t) => {
+  const states = [];
+  const secret = "primary-auth-test";
+  t.after(async () => {
+    for (const state of states) {
+      await state.replication.stop();
+      state.server.closeAllConnections();
+      await new Promise((resolve) => state.server.close(resolve));
+      state.node.db.dispose();
+    }
+  });
+  for (const id of ["writer", "replica"]) {
+    const node = new CRDTNode({ id, shardMap: { shards: { default: { peers: [{ nodeId: "writer" }, { nodeId: "replica" }] } } } });
+    const state = await startServer({ node, writeMode: "primary", auth: { jwtSecret: secret,
+      users: [{ _id: "admin", username: "admin", password: "root", admin: true }] },
+      clusterSecret: secret, environment: {}, bootstrapLogger: null });
+    node.url = `http://127.0.0.1:${state.port}`;
+    states.push(state);
+  }
+  const [writer, replica] = states;
+  const map = { shards: { default: { peers: states.map(({ node }) => ({ url: node.url })) } } };
+  for (const { node } of states) node.replaceShardMap(shardMapFromHttp(map, node.id, { secret }));
+  assert.ok(writer.node.has("_global", "users", "admin"));
+  assert.equal(replica.node.has("_global", "users", "admin"), false);
+  writer.node.insertMany("app", "users", [{ _id: "legacy", username: "legacy", password: LEGACY_HASH }]);
+  const sequence = writer.node.seq;
+  let flushed = 0;
+  writer.auth.durability.afterWrite = async () => { flushed++; };
+  const response = await fetch(`${replica.node.url}/api/app/users/auth`, { method: "POST",
+    headers: { "content-type": "application/json" }, body: JSON.stringify({ username: "legacy", password: LEGACY_PASSWORD }) });
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal((await response.json()).user._id, "legacy");
+  assert.equal(writer.node.seq, sequence + 1);
+  assert.equal(parsePasswordHash(writer.node.getField("app", "users", "legacy", "password")).iterations, 600000);
+  assert.equal(replica.node.seq, 0);
+  assert.equal(replica.node.has("app", "users", "legacy"), false);
+  assert.equal(flushed, 1);
+});
 
 function deferred() {
   let resolve;
@@ -46,6 +86,105 @@ async function fixture(t, options = {}) {
   const login = (username, password) => call("POST", "/api/app/users/auth", { username, password }, { authenticated: false });
   return { ...state, base, token, call, login };
 }
+
+test("session user redaction shares ordinary read visibility without mutating user data", () => {
+  const auth = new AuthService({}, {});
+  const user = {
+    _id: "account", username: "account", password: "stored-hash", _vec: [1, 2],
+    profile: { label: "public", password: "nested-secret", _vec: [3, 4],
+      accounts: [{ password: "array-secret", active: true }, [{ _vec: [5, 6], name: "kept" }], null] },
+    permissions: [{ name: "owner", query: { owner: "account" }, perm: "RRU" }],
+    collectionPermissions: { read: ["docs", "docs"], write: ["docs"] },
+  };
+  const original = structuredClone(user);
+  const safe = auth.redactUser(user);
+  assert.deepEqual(safe, {
+    ...auth.redactObject("app", "members", user),
+    permissions: [{ name: "owner", query: { owner: "account" }, perm: "ru" }],
+    collectionPermissions: { read: ["docs"], write: ["docs"] },
+  });
+  assert.equal(safe.password, undefined);
+  assert.deepEqual(safe._vec, original._vec);
+  assert.deepEqual(safe.profile, original.profile);
+  assert.deepEqual(auth.redactObject("app", "members", [user])[0].profile, original.profile);
+  assert.equal(auth.redactObject("app", "members", [user])[0].password, undefined);
+  const reference = { type: "reference", collection: "members", value: "linked",
+    object: { _id: "linked", password: "linked-root", _vec: [1, 2], profile: { password: "ordinary-data" } } };
+  assert.deepEqual(auth.redactUser({ _id: "root", links: [reference] }), {
+    _id: "root", links: [{ ...reference, object: { _id: "linked", _vec: [1, 2], profile: { password: "ordinary-data" } } }],
+  });
+  assert.equal(reference.object.password, "linked-root");
+  assert.deepEqual(user, original);
+  assert.equal(auth.redactUser(null), null);
+  assert.equal(auth.redactUser(undefined), undefined);
+  assert.deepEqual(auth.redactUser({ _id: "plain", label: "password" }), { _id: "plain", label: "password" });
+});
+
+test("login and renewal redact root passwords while vector storage and nested data stay independent", async (t) => {
+  const { node, auth, call } = await fixture(t);
+  const path = "/api/app/members";
+  const profile = { label: "public", password: "nested-secret", _vec: [0, 1],
+    accounts: [{ password: "array-secret", name: "kept" }, [null, { _vec: [1, 0], active: true }]] };
+  for (const admin of [false, true]) {
+    const _id = `account-${admin}`;
+    const created = await call("POST", `${path}/object`, {
+      _id, username: _id, password: "secret", _vec: [1, 0], profile, admin,
+      permissions: [{ query: { owner: _id }, perm: "ru" }],
+      collectionPermissions: { read: ["docs"], write: ["docs"] },
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const before = node.get("app", "members", _id);
+    const original = structuredClone(before);
+    const sequence = node.seq;
+    const login = await call("POST", `${path}/auth`, { username: _id, password: "secret" }, { authenticated: false });
+    assert.equal(login.status, 200, JSON.stringify(login.body));
+    const renew = await call("POST", `${path}/renew`, { refreshToken: login.body.refreshToken }, { authenticated: false });
+    assert.equal(renew.status, 200, JSON.stringify(renew.body));
+    for (const session of [login.body, renew.body]) {
+      assert.deepEqual(session.user, auth.redactObject("app", "members", original));
+      assert.equal(session.user.password, undefined);
+      assert.equal(session.user._vec, undefined);
+      assert.deepEqual(session.user.profile, profile);
+      const checked = auth.authenticateRequest({ headers: { authorization: `Bearer ${session.accessToken}` } });
+      assert.equal(checked.ok, true);
+      assert.equal(checked.claims.admin, admin);
+      assert.deepEqual(checked.claims.permissions, original.permissions);
+      assert.deepEqual(checked.claims.collectionPermissions, original.collectionPermissions);
+    }
+    assert.deepEqual(before, original);
+    assert.deepEqual(node.get("app", "members", _id), original);
+    assert.equal(node.seq, sequence);
+    assert.equal(await verifyPassword("secret", original.password), true);
+  }
+});
+
+test("non-vector _vec data survives public reads, writes, login and renewal", async (t) => {
+  for (const vector of [false, { field: "embedding" }]) {
+    const { node, auth, call, login, base, token } = await fixture(t, { node: new CRDTNode({ vector }) });
+    const user = { _id: "account", username: "account", password: "secret", _vec: [1, 2],
+      profile: { _vec: [3, 4], password: "application-data" } };
+    const response = await fetch(`${base}/api/app/users/object`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify(user),
+    });
+    const created = await response.json();
+    assert.equal(response.status, 201, JSON.stringify(created));
+    const read = await call("GET", "/api/app/users/object/account");
+    assert.equal(read.status, 200);
+    const session = await login("account", "secret");
+    assert.equal(session.status, 200);
+    const renewed = await call("POST", "/api/app/users/renew", { refreshToken: session.body.refreshToken }, { authenticated: false });
+    assert.equal(renewed.status, 200);
+    for (const object of [created, read.body, session.body.user, renewed.body.user]) {
+      assert.equal(object.password, undefined);
+      assert.deepEqual(object._vec, user._vec);
+      assert.deepEqual(object.profile, user.profile);
+    }
+    assert.deepEqual(auth.redactObject("app", "users", node.get("app", "users", user._id)), read.body);
+    assert.deepEqual(node.getField("app", "users", user._id, "_vec"), user._vec);
+    assert.deepEqual(node.getVector("app", "users", user._id), null);
+  }
+});
 
 test("single, bulk and streamed password writes share the same hashing policy", async (t) => {
   const { node, call, login } = await fixture(t);
@@ -266,7 +405,10 @@ test("streamed credentials are hashed once on their shard owner through any ingr
   const users = states.map((state) => {
     let n = 0;
     while (a.node.shardForObject("app", "users", `${state.node.id}-${n}`) !== state.node.id) n++;
-    return { _id: `${state.node.id}-${n}`, username: state.node.id, password: "first" };
+    return { _id: `${state.node.id}-${n}`, username: state.node.id, password: "first", _vec: [1, 0],
+      profile: { label: "public", password: "nested-secret", accounts: [{ _vec: [0, 1], active: true }] },
+      permissions: [{ query: { owner: state.node.id }, perm: "r" }],
+      collectionPermissions: { read: ["docs"] } };
   });
   const path = "/api/app/users/object";
   assert.equal((await a.call("POST", path, users, { stream: true })).status, 201);
@@ -277,6 +419,25 @@ test("streamed credentials are hashed once on their shard owner through any ingr
     const hash = states[i].node.getField("app", "users", user._id, "password");
     assert.equal(await verifyPassword("third", hash), true);
     assert.equal(states[1 - i].node.has("app", "users", user._id), false);
-    for (const state of states) assert.equal((await state.login(user.username, "third")).status, 200);
+    const stored = states[i].node.get("app", "users", user._id);
+    const original = structuredClone(stored);
+    for (const state of states) {
+      const login = await state.login(user.username, "third");
+      assert.equal(login.status, 200);
+      const renew = await state.call("POST", "/api/app/users/renew", { refreshToken: login.body.refreshToken }, { authenticated: false });
+      assert.equal(renew.status, 200, JSON.stringify(renew.body));
+      for (const session of [login.body, renew.body]) {
+        assert.deepEqual(session.user, state.auth.redactObject("app", "users", original));
+        assert.equal(session.user.password, undefined);
+        assert.equal(session.user._vec, undefined);
+        assert.deepEqual(session.user.profile, user.profile);
+        const checked = state.auth.authenticateRequest({ headers: { authorization: `Bearer ${session.accessToken}` } });
+        assert.equal(checked.ok, true);
+        assert.deepEqual(checked.claims.permissions, original.permissions);
+        assert.deepEqual(checked.claims.collectionPermissions, original.collectionPermissions);
+      }
+    }
+    assert.deepEqual(stored, original);
+    assert.deepEqual(states[i].node.get("app", "users", user._id), original);
   }
 });

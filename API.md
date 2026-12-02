@@ -10,7 +10,7 @@ Public HTTP reference. The [JavaScript client](https://github.com/objy-org/objy-
 
 Examples use `{URL}` for the server base URL. Send requests to any node; the database routes them to the owning shard.
 
-Creation/meta changes use fixed administrative primaries; deletion/topology use the first shard's primary. If unavailable, administration returns `503` or forwarding timeout `504`, without failover. Ordinary CRUD can use surviving replicas. [Live resharding](DB.md#availability-and-resharding) keeps CRUD running during copying, with a short handover barrier that can return `503`. Schema changes wait until migration completes.
+Creation/meta changes use fixed administrative primaries; deletion/topology use the first shard's primary. If unavailable, administration returns `503` or forwarding timeout `504`, without failover. Ordinary writes can use surviving replicas in the default `cluster.writeMode: "multiwriter"`. With `"primary"`, every object write routes to the first peer of its shard; its failure returns `503`/`504` without replica fallback. Single, bulk, NDJSON, and files share this rule. Reads still use replicas unless requesting a [CAS version](#conditional-writes-cas). [Write mode](DB.md#write-mode) changes neither WAL acknowledgement nor asynchronous replication. [Live resharding](DB.md#availability-and-resharding) keeps CRUD running during copying, with a short handover barrier that can return `503`. Schema changes wait until migration completes.
 
 ```text
 database
@@ -62,7 +62,7 @@ Replication is asynchronous and whole-object last-write-wins. Successive writes 
 
 Any collection can contain users. First boot creates `admin` in `_global/users` and prints its password once; `OBJYDB_ADMIN_PASSWORD` can supply it instead.
 
-Passwords are hashed on write and redacted from responses. Tokens are scoped to the database and collection used for authentication.
+Top-level passwords are hashed on write. With authentication enabled, public object responses and login/renewal `user` objects omit each database object's top-level `password`, including expanded reference targets. Nested application fields such as `settings.password` remain ordinary data. Stored data and token permissions are unchanged. Tokens are scoped to the database and collection used for authentication.
 
 Password inputs are plaintext, even if hash-like, limited to 1024 UTF-8 bytes. Hashing uses salted PBKDF2-HMAC-SHA256 (600,000 iterations); login durably upgrades weaker hashes. Work is asynchronous and bounded; overload returns `503` / `Retry-After`.
 
@@ -447,7 +447,7 @@ HTTP/1.1 204 No Content
 
 ## Objects
 
-Objects accept strings, numbers, booleans, arrays, nested objects, and `null` in any shape. Omitted `_id` values become 16-character URL-safe IDs. Single/bulk operations share the base route; `_vec` is hidden from ordinary reads.
+Objects accept strings, numbers, booleans, arrays, nested objects, and `null` in any shape. Omitted `_id` values become 16-character URL-safe IDs. Single/bulk operations share the base route. With vector handling enabled, the configured vector field (default `_vec`) is extracted into separate storage and is not part of ordinary object reads.
 
 ### Insert One
 
@@ -576,6 +576,57 @@ Authorization: Bearer <accessToken>
 ```http
 HTTP/1.1 204 No Content
 ```
+
+### Conditional Writes (CAS)
+
+Optional compare-and-set prevents a stale edit from overwriting a newer object. Requires `cluster.writeMode: "primary"` on every node. Existing URLs, bodies, response shapes and requests without CAS headers are unchanged. Any API node can handle the request; CAS reads and writes route to the shard's fixed writer.
+
+**Request a version**
+
+```http
+GET {URL}/api/{db}/{collection}/object/object-1
+Authorization: Bearer <accessToken>
+X-ObjyDB-CAS: 1
+```
+
+**Response**
+
+```http
+HTTP/1.1 200 OK
+X-ObjyDB-Version: <opaque-version>
+Cache-Control: no-store
+Content-Type: application/json
+
+{"_id":"object-1","status":"active","score":42}
+```
+
+**Write only if that version still matches**
+
+```http
+PATCH {URL}/api/{db}/{collection}/object/object-1
+Authorization: Bearer <accessToken>
+Content-Type: application/json
+X-ObjyDB-If-Version: <opaque-version>
+
+{"$set":{"score":43}}
+```
+
+**Response**
+
+```http
+HTTP/1.1 200 OK
+X-ObjyDB-Version: <new-opaque-version>
+Cache-Control: no-store
+Content-Type: application/json
+
+{"_id":"object-1","status":"active","score":43}
+```
+
+The same condition header works on single-object `PUT` (including multipart file replacement) and `DELETE`. Successful deletion still returns `204` without a new version. A mismatch or missing target returns `412` with the usual `{ "error": "..." }` error format; no object mutation is committed. Read again before deciding whether to retry. Invalid headers, CAS in `multiwriter` mode, and CAS on bulk, NDJSON, query, blob or schema routes return `400` before those operations begin.
+
+Tokens belong to the physical source object, including its reference links, not expanded reference targets, virtual structure defaults or hook-rendered output. Changes to a referenced object do not invalidate the source version. Tokens expire across writer-process restarts, topology changes or database/collection recreation. They are opaque, not timestamps, and are not HTTP cache ETags.
+
+The comparison and mutation share one synchronous commit step after hashing/backpressure waits. Normal writes still work without conditions and can overwrite an earlier CAS write. CAS adds neither transactions nor stronger crash durability: existing WAL acknowledgement and asynchronous replication remain unchanged. Trusted plugin side effects are not rolled back. Deploy matching CAS-capable code and write mode across the cluster before use.
 
 ## Bulk Objects
 
@@ -842,7 +893,7 @@ Collection grants provide broad read or write access by collection name:
 }
 ```
 
-`read` allows reads/queries; `write` allows create/update/delete, not read. Create users at `POST /api/{db}/users/object`; permission changes require login or renewal.
+`read` allows reads/queries; `write` grants create/update/delete, not read. Updating an existing object also requires read access, from a collection grant or a matching read rule. Write-only access still permits creation and deletion. Create users at `POST /api/{db}/users/object`; permission changes require login or renewal.
 
 Object-level rules combine a query with `c`, `r`, `u`, and `d` permissions:
 
@@ -861,15 +912,17 @@ Object-level rules combine a query with `c`, `r`, `u`, and `d` permissions:
 }
 ```
 
-Read rules merge into queries; updates must permit stored and resulting values. Non-admins without matching rules or grants are denied.
+Read rules merge into queries. PUT/PATCH of an existing object requires `r` on the stored object and `u` on both stored and resulting values; `u` alone is not sufficient. PUT creating a missing object requires `c`, as does POST. Non-admins without matching rules or grants are denied.
+
+Write responses include only readable objects. If an allowed write produces an unreadable object, a single request returns a count-only acknowledgement: `{"inserted": 1}` (POST), `{"replaced": 1}` (PUT), or `{"updated": 1}` (PATCH), with the usual success status. Bulk `items` omit unreadable objects; counts still report all successful writes. Read permission on the resulting object is not required to commit the write.
 
 Account security is separate from ordinary collection-write access, in every collection:
 
 - Only a database admin (for that database) or global admin may assign or change an account's `admin`, `role`, `permissions`, `collectionPermissions`, or `tokenVersion`.
-- With the usual write permission, users may change their own credentials or delete their own account. Other accounts' credentials and deletion require an admin. Ownership matches database, collection, and `_id`, not username alone.
+- Users may change their own credentials with read and update access, or delete their account with delete access. Other accounts' credentials and deletion require an admin. Ownership matches database, collection, and `_id`, not username alone.
 - Creating an unprivileged account is allowed with create permission; activating an object with existing privilege fields requires an admin. Ordinary non-account objects may still use those field names as business data.
 
-Checks cover single, bulk, NDJSON, multipart, and hook-modified writes. Violations return `403`, not silently stripped fields. Issued access tokens retain authority until expiry.
+Checks cover single, bulk, NDJSON, multipart, and hook-modified writes on the handling shard, and are rechecked after waiting for write capacity. Permission violations return `403` before that batch is written; earlier streamed batches may already have succeeded. Replication and restore do not use public-user permissions. Issued access tokens retain authority until expiry.
 
 ## File Handling
 
@@ -1106,6 +1159,8 @@ Permission-denied reads report `permission-denied`; reference queries add `refer
 
 Aggregation is supplied as `$aggregate` inside the query object. Supported operators are `$sum`, `$avg`, `$min`, `$max`, and `$count`.
 
+With authentication enabled, using an object's top-level `password` as a grouping or metric input returns `403`, for administrators too. This also protects reference targets' own root passwords; returning a whole reference target containing its password is rejected, not silently changed. Nested application fields such as `settings.password` and vector fields are not blocked. Output aliases are unrestricted: `"password": { "$sum": "score" }` computes a public score sum. This applies to both query endpoints and legacy aggregates; `auth: false` disables this protection along with ordinary read redaction.
+
 **Request**
 
 ```http
@@ -1139,7 +1194,7 @@ Content-Type: application/json
 
 ## Vector Search
 
-Store embeddings on `_vec`. The vector is indexed separately and hidden from normal read responses.
+Supply embeddings on `_vec` (the default vector field). With vector handling enabled, vectors are extracted from the object body, stored and indexed separately, and are not reattached to ordinary reads. This is storage behavior, not response redaction; with vector handling disabled, `_vec` is ordinary object data.
 
 ### Insert Vector Object
 
@@ -1450,6 +1505,10 @@ OBJY DB keeps public responses close to the requested operation:
 | Successful delete | `204 No Content`. |
 
 Errors use a JSON body containing at least `error`. Additional fields may include `code`, `operationStarted`, `writeMayHaveSucceeded`, committed import counts, restore progress, or index readiness.
+
+Malformed request URLs or invalid percent-encoded paths return `400`, including during restore. If a response has already started when its handler fails, the connection closes instead of sending a second response.
+
+Unexpected request-handler failures are logged to stderr during startup/restore only; malformed-request errors are not logged.
 
 Configuration bounds JSON bodies, objects, bulk counts/bytes, file uploads, and persistence pressure. Oversized requests return `413`; restore/pressure responses may include `Retry-After`. Object page limits are listed under [Query](#query).
 

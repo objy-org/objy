@@ -131,6 +131,7 @@ Durable S3 example, not defaults. Create the bucket first; use a distinct prefix
     "resumeWritesPercent": 78
   },
   "cluster": {
+    "writeMode": "multiwriter",
     "syncMs": 2500,
     "forwardTimeoutMs": 60000,
     "replicationTimeoutMs": 60000,
@@ -176,7 +177,7 @@ Durable S3 example, not defaults. Create the bucket first; use a distinct prefix
 | `storage` | Object engine and automatic, bounded value dictionaries. `object` is the default and only built-in engine. |
 | `files` | Private blobs; `off` by default. `s3` inherits `persistence.s3`, with optional `files.s3` overrides. |
 | `memoryGuard` | RSS-based write admission; disabled by default. Uses per-process `limitMb` or detected container/host memory. |
-| `cluster` | Initial `shardMap`, shared map storage, replication hints, `syncMs` (default 2500), and forwarding/replication timeouts (both 60000). |
+| `cluster` | Write mode, initial `shardMap`, shared map storage, replication hints, `syncMs` (default 2500), and forwarding/replication timeouts (both 60000). |
 | `auth` | JWT lifetimes and initial-user options. Enabled by default; missing secrets are generated. |
 | `persistence` | S3 connection, namespace, acknowledgement, journals, snapshots, and retention. Defaults: `mode: "off"`, `ack: "memory"`. |
 | `imports` | Bounded write admission: `maxBulkObjects`, `maxBulkBytes`, `maxObjectBytes`, `maxPendingPersistenceBytes`, `persistenceWaitMs`, and `retryAfterMs`. |
@@ -224,7 +225,7 @@ A **database** is a namespace; a **collection** holds objects and one metadata d
 
 - `_id`: unique per collection; omitted IDs become random, 16-character URL-safe strings. Use `createdAt`, not IDs, for chronological order.
 - References: live links expanded as `.object`, also usable in query paths.
-- `_vec`: supplied embedding, stored separately and hidden from ordinary reads.
+- `_vec`: supplied embedding, extracted into separate vector storage when enabled; not reattached to ordinary reads.
 - `_file`: server-managed link to private S3 file content.
 
 Reads return full JSON, transparently hydrating columns and compressed fields. Expanded references and structure defaults are read views, not persisted copies.
@@ -326,6 +327,8 @@ await assets.search({
 Queries support comparisons, array membership (`$contains`), logic, nested paths, sorting, and paging. `search` handles ordinary and vector queries. Aggregation supports grouping, `$sum`, `$avg`, `$min`, `$max`, and `$count`; sum/average inputs must be finite numbers, not numeric strings. See [all operators and responses](API.md).
 
 The planner combines indexes, columns, and scans. Indexed grouping over a column can avoid full-object hydration, not all per-value work. `x-objydb-query-path` reports paths such as `index-full`, `scan`, or `aggregate-*`; sharded responses may list several.
+
+Authenticated aggregation protects each object's top-level `password`, including reference targets, even for admins. Nested application fields such as `settings.password` and vector fields are not blocked; output aliases remain unrestricted. With `auth: false`, read redaction and these checks are disabled.
 
 ### Sorting and Paging
 
@@ -454,6 +457,8 @@ HNSW search uses cosine similarity, ordinary filters, and permissions. It is app
 
 Configure `vector.enabled`, `vector.field` (default `_vec`), and `vector.hnsw` (`M`, `efConstruction`, `efSearch`). Boot, rebuilds, or vector writes can cause `503` / `"vector index warming"`. Retry search after warmup, not the insert; ordinary reads remain available.
 
+Vector handling extracts the configured field into separate storage; ordinary reads do not reattach it. With vector handling disabled, `_vec` is ordinary object data, not automatically hidden.
+
 ## Files
 
 Enable `files.mode: "s3"`. Each object can wrap one private blob:
@@ -483,7 +488,7 @@ Replacement stages a blob, commits its pointer, then removes the old blob best-e
 
 Startup creates the missing administrator in `_global/users` and prints its generated password once. Set `OBJYDB_ADMIN_PASSWORD` before first boot to choose it; this never resets an existing user. Protect logs and bootstrap state.
 
-Any collection can hold users with `username` and `password`; hashes are excluded from public reads. Login at `/api/{database}/{collection}/auth`, renew at `/api/{database}/{collection}/renew`. Tokens default to one hour (access) and 14 days (refresh). Global admins log in at `_global/users`.
+Any collection can hold users with top-level `username` and `password`. With authentication enabled, public object reads and login/renewal `user` objects hide each object's root `password`, including expanded reference targets; nested application fields remain unchanged. Stored data and token permissions are unaffected. Login at `/api/{database}/{collection}/auth`, renew at `/api/{database}/{collection}/renew`. Tokens default to one hour (access) and 14 days (refresh). Global admins log in at `_global/users`.
 
 Passwords accept plaintext, up to 1024 UTF-8 bytes. Node's asynchronous PBKDF2-HMAC-SHA256 uses 600,000 iterations, a 16-byte random salt, and a 32-byte hash, without an external package. Two active and 32 waiting jobs bound work per process; overload returns `503` / `Retry-After`. Successful login durably upgrades weaker hashes; restore and replication preserve hashes unchanged.
 
@@ -514,9 +519,11 @@ Non-admin users have no access unless granted permissions. Object-level rules li
 }
 ```
 
-`perm` combines `c` (create), `r` (read), `u` (update), and `d` (delete). Read constraints merge into queries; updates check stored and resulting values. `collectionPermissions: { "read": ["assets"], "write": ["assets"] }` grants collection-wide access; write does not imply read. Context and schema administration has separate requirements. Renew or log in after permission changes; see [exact policies](API.md#permissions).
+`perm` combines `c` (create), `r` (read), `u` (update), and `d` (delete). Read constraints merge into queries. Updating an existing object requires read access to it and update access to both stored and resulting values. `u` alone is not sufficient. Creation and deletion keep their separate permissions.
 
-Collection writes do not grant account administration. Only an authorized admin can change account authority (`admin`, `role`, `permissions`, `collectionPermissions`, `tokenVersion`) or activate objects carrying it. Users need ordinary write permission to change their own credentials or delete their account; changing others requires an admin. Ownership matches database, collection, and `_id`. Non-account objects may use those names as business fields. Checks cover every public write format after hooks, not restore/replication.
+`collectionPermissions: { "read": ["assets"], "write": ["assets"] }` grants collection-wide access; editing existing objects requires both, or equivalent matching object-level rules. Write responses contain only readable objects; otherwise they acknowledge the count, without undoing a successful write. Bulk counts include writes whose objects are omitted. Context and schema administration has separate requirements. Renew or log in after permission changes; see [exact policies](API.md#permissions).
+
+Collection writes do not grant account administration. Only an authorized admin can change account authority (`admin`, `role`, `permissions`, `collectionPermissions`, `tokenVersion`) or activate objects carrying it. Users need read and update access to change their own credentials, or delete access to remove their account; changing others requires an admin. Ownership matches database, collection, and `_id`. Non-account objects may use those names as business fields. Checks cover every public write format after hooks, not restore/replication.
 
 Checks use current fields, not another authorization index. Non-admin writes may decompress cold credentials; admin writes skip this check.
 
@@ -560,15 +567,33 @@ Shared state uses ordinary S3 GET/PUT/LIST/DELETE, not conditional ETag writes. 
 
 One global map partitions all objects by `_id` hash, not database or byte size. Object counts tend to balance; memory usage may not.
 
-A **shard** partitions data; **replicas** copy it. CRUD routes to an available owner. Queries fan out in parallel to one replica per shard, with timeouts, then merge and page globally. See [Cluster Setup](#cluster-setup) for the four-node example.
+A **shard** partitions data; **replicas** copy it. CRUD routes to an owner according to the write mode below. Queries fan out in parallel to one replica per shard, with timeouts, then merge and page globally. See [Cluster Setup](#cluster-setup) for the four-node example.
+
+Each shard has its own peer list. `default` is an ordinary shard name, not a wildcard for other shards.
 
 Replication is asynchronous: hints trigger pulls; periodic anti-entropy catches missed hints. `cluster.syncMs` sets this safety interval, not acknowledgement. Hints default to 25 ms debounce and 128 scopes. Immediate reads from another replica may lag.
 
 Writes use whole-object last-write-wins; acknowledgement is not a replication barrier. Successive writes reaching different replicas, including after failover, are not guaranteed to preserve client order. A lagging replica can report an object missing or skip an update. Failed requests can have partial effects: internal forwarding does not automatically replay ambiguous mutations on another replica.
 
+### Write Mode
+
+```json
+{ "cluster": { "writeMode": "primary" } }
+```
+
+`multiwriter` (default) accepts object writes on any owning replica. `primary` routes every object write to the first peer of its shard, including bulk, NDJSON, and files. Any API node remains an entry point. Reads still use replicas and may lag; replication and restore still apply on every owner.
+
+Login also uses shard writers because it can upgrade password hashes; token renewal remains read-only. Each configured shard needs a first peer. Without a shard map, a standalone node remains writable.
+
+If the fixed writer is unavailable, writes return `503` or forwarding timeout `504`, never fall back to another replica. There is no election or automatic promotion. WAL acknowledgement, asynchronous replication, and S3 persistence are unchanged; this mode adds no transactions or stronger crash durability.
+
+Primary mode supports optional [CAS headers](API.md#conditional-writes-cas) for single-object `GET`, `PUT`, `PATCH` and `DELETE`, including multipart replacement. CAS reads use the writer; ordinary reads still use replicas. Only callers sending the headers request a version check. Tokens reuse existing object metadata, with no extra per-object version table, and become stale after writer restarts, topology changes or context recreation. Bulk and NDJSON remain unchanged and reject CAS headers before writing.
+
+Use the same mode on all nodes; stop the cluster together before switching modes. Change the first peer through the existing controlled topology-change mechanism, not by editing a running node's config. Snapshot and administrative roles remain unchanged.
+
 ### Availability and Resharding
 
-Surviving replicas can handle ordinary CRUD. Creation/meta changes use assigned fixed primaries; topology/deletion also have a fixed coordinator. Administration may fail if its primary is down; snapshot publication pauses for an unavailable shard primary.
+Surviving replicas can handle reads and, in `multiwriter` mode, ordinary writes. In `primary` mode only the first peer of each shard originates object changes. Creation/meta changes use assigned fixed primaries; topology/deletion also have a fixed coordinator. Administration may fail if its primary is down; snapshot publication pauses for an unavailable shard primary.
 
 **Live changes:** start the additional nodes with the same S3 settings and secrets, then submit the desired map to any existing node. Starting a process alone does not assign it data. Map changes use the cluster secret, not a public user token:
 
@@ -673,5 +698,7 @@ export function register({ objectHooks }) {
 Enable with collection meta `{ "hooks": { "enabled": true, "use": ["audit"] } }`. Operation-specific selection is optional; `enabled: false` disables all hooks.
 
 Call and await `next()` exactly once. Hooks run once per handled batch, including streamed batches, never on restore/replication. The database retains auth, permissions, routing, and durability. Deploy consistent plugins to all handlers. Plugins are not sandboxed; errors after `next()` may follow committed writes. Hooks are neither distributed transactions nor foreign-data indexes.
+
+Primary routing does not move hooks away from API ingress. Direct `node` writes from plugins must run on the shard writer in primary mode; they reject elsewhere instead of silently forwarding.
 
 Programmatic registration: `@objy/db/hooks`. See [Contributing](CONTRIBUTING.md) for development and [REST](API.md) for request formats.

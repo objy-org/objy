@@ -20,7 +20,7 @@ import { nodeCompression } from "../src/node-runtime.js";
 const SECRET = "migration-test";
 const headers = { "content-type": "application/json", "x-objydb-cluster-secret": SECRET };
 
-export async function clusterFixture(t, { shards = 2, replicas = 1, spare = 1, storage = new MemoryObjectStorage(), ack = "localWal", hooks, auth = false, timeoutMs = 1000 } = {}) {
+export async function clusterFixture(t, { shards = 2, replicas = 1, spare = 1, storage = new MemoryObjectStorage(), ack = "localWal", hooks, auth = false, timeoutMs = 1000, writeMode = "multiwriter" } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "objy-live-"));
   const nodes = [];
   const urls = [];
@@ -34,7 +34,7 @@ export async function clusterFixture(t, { shards = 2, replicas = 1, spare = 1, s
     [`s${String(i).padStart(3, "0")}`, { peers: urls.slice(i * copies, i * copies + copies).map((url) => ({ url })) }])) });
   const initial = normalizeShardMap(desired(shards));
   for (let i = 0; i < shards * replicas + spare; i++) {
-    const node = new CRDTNode({ id: `live-${i}`, retainOps: 4, syncBatchSize: 128, storage: { compression: nodeCompression } });
+    const node = new CRDTNode({ id: `live-${i}`, retainOps: 4, syncBatchSize: 128, writeMode, storage: { compression: nodeCompression } });
     const persistence = new PersistenceManager({ node, storage, prefix: "live", durable: true,
       flushMs: 0, snapshotMs: 0, opBatchSize: 1_000_000, ack, localWal: { mode: "on", dir },
       imports: { maxPendingPersistenceBytes: 128 * 1024 * 1024 } });
@@ -69,7 +69,7 @@ export async function clusterFixture(t, { shards = 2, replicas = 1, spare = 1, s
     // Simulate process loss without a graceful persistence flush.
     previous.persistence.unsubscribe?.();
     const map = await previous.mapStore.load();
-    const node = new CRDTNode({ id: previous.node.id, url: previous.url, shardMap: map, storage: { compression: nodeCompression } });
+    const node = new CRDTNode({ id: previous.node.id, url: previous.url, shardMap: map, writeMode, storage: { compression: nodeCompression } });
     const persistence = new PersistenceManager({ node, storage, prefix: "live", durable: true,
       flushMs: 0, snapshotMs: 0, opBatchSize: 1_000_000, ack, localWal: { mode: "on", dir } });
     await persistence.restore();
@@ -168,6 +168,77 @@ test("online grow and shrink preserve complete objects, ownership, indexes and d
   await resize(nodes, desired(2));
   await assertRestored(nodes, storage, expected);
   assert.equal(nodes[2].node.count("test", "items"), 0);
+});
+
+test("CAS stays atomic during live copying and rejects old writer tokens after grow, shrink and restart", async (t) => {
+  const { nodes, storage, desired, restart } = await clusterFixture(t, { shards: 1, replicas: 2, spare: 2, writeMode: "primary" });
+  const path = "/api/test/items/object";
+  const objects = Array.from({ length: 600 }, (_, i) => ({ _id: `cas-live-${i}`, kind: `g${i % 3}`, score: i, payload: "cold ".repeat(100) }));
+  for (const { node } of nodes) node.setCollectionMeta("test", "items", { indexes: ["kind"], columns: ["score"],
+    tiering: { mode: "compressedMemory", offload: ["payload"], minBytes: 1 } });
+  assert.equal((await request(nodes[1], "POST", path, objects, { prefer: "return=minimal" })).status, 201);
+  const target = new ShardMap({ ...desired(2), topology: { partitioner: JUMP_PARTITIONER } });
+  const object = objects.find((row) => target.shardForObject("test", "items", row._id) === "s001");
+  assert.ok(object);
+  const stable = objects.find((row) => target.shardForObject("test", "items", row._id) === "s000");
+  const stableVersion = nodes[0].node.objectVersion("test", "items", stable._id);
+  const stableTimestamp = structuredClone(nodes[0].node.db.getCollection("test", "items").meta.get(stable._id).ts);
+  const expected = new Map(objects.map((row) => [row._id, row]));
+  const cas = async (index, method, version, body) => {
+    const response = await fetch(nodes[index].url + `${path}/${object._id}`, { method,
+      headers: { ...headers, ...(method === "GET" ? { "x-objydb-cas": "1" } : { "x-objydb-if-version": version }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, version: response.headers.get("x-objydb-version"), body: await response.json() };
+  };
+  const initial = await cas(3, "GET");
+  assert.equal(initial.status, 200);
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  t.after(() => release());
+  const donor = nodes[0].migration;
+  const distribute = donor._distribute.bind(donor);
+  let copying = false;
+  donor._distribute = async (...args) => {
+    if (args[2] === "base") { copying = true; await blocked; }
+    return distribute(...args);
+  };
+  assert.equal((await request(nodes[1], "PUT", "/cluster/shards", desired(2))).status, 202);
+  await waitFor(() => copying, "CAS live copy");
+  const during = await cas(1, "PATCH", initial.version, { $set: { score: 10000 } });
+  assert.equal(during.status, 200, JSON.stringify(during.body));
+  assert.equal((await cas(3, "PATCH", initial.version, { $set: { score: -1 } })).status, 412);
+  expected.set(object._id, { ...object, score: 10000 });
+  release();
+  await donor.running;
+  assert.equal(donor.lastError, null, donor.lastError?.stack);
+  await assertRestored(nodes, storage, expected);
+  assert.deepEqual(nodes[0].node.db.getCollection("test", "items").meta.get(stable._id).ts, stableTimestamp);
+  assert.notEqual(nodes[0].node.objectVersion("test", "items", stable._id), stableVersion);
+  const grown = await cas(1, "GET");
+  assert.equal(grown.body.score, 10000);
+  assert.notEqual(grown.version, during.version);
+  assert.equal((await cas(0, "PATCH", during.version, { $set: { score: -2 } })).status, 412);
+  const changed = await cas(3, "PATCH", grown.version, { $set: { score: 10001 } });
+  assert.equal(changed.status, 200, JSON.stringify(changed.body));
+  expected.set(object._id, { ...object, score: 10001 });
+  await resize(nodes, desired(1));
+  await assertRestored(nodes, storage, expected);
+  assert.notEqual(nodes[0].node.objectVersion("test", "items", stable._id), stableVersion);
+  assert.equal((await cas(1, "PATCH", changed.version, { $set: { score: -3 } })).status, 412);
+  const shrunk = await cas(2, "GET");
+  assert.equal(shrunk.body.score, 10001);
+  const aggregate = await request(nodes[1], "POST", "/api/test/items/search", {
+    $aggregate: { groupBy: "kind", fields: { total: { $sum: "score" }, count: { $count: true } } }, $refDepth: 0,
+  });
+  assert.equal(aggregate.status, 200);
+  assert.equal(aggregate.body.reduce((sum, group) => sum + group.count, 0), objects.length);
+  assert.equal(aggregate.body.reduce((sum, group) => sum + group.total, 0), 599 * 600 / 2 - object.score + 10001);
+  await restart(0);
+  assert.equal((await cas(1, "PATCH", shrunk.version, { $set: { score: -4 } })).status, 412);
+  const restarted = await cas(3, "GET");
+  assert.equal(restarted.body.score, 10001);
+  assert.equal((await cas(1, "PATCH", restarted.version, { $set: { score: 10002 } })).status, 200);
 });
 
 test("copy keeps the source view authoritative and captures writes and deletes from every replica", async (t) => {

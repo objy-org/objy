@@ -3,7 +3,7 @@ import { createAuthService } from "./auth.js";
 import { localClusterStatus } from "./cluster-status.js";
 import { CRDTNode } from "./crdt.js";
 import { ContextLifecycle } from "./context-lifecycle.js";
-import { HttpRouter, json } from "./http-router.js";
+import { HttpRouter, guardRequest, json, requestUrl } from "./http-router.js";
 import { createAuthInterface } from "./interfaces/auth.js";
 import { createClusterInterface, httpPeer, shardMapFromHttp } from "./interfaces/cluster.js";
 import { createPublicObjectInterface } from "./interfaces/public-object.js";
@@ -18,6 +18,7 @@ import { ShardRequestRouter } from "./shard-router.js";
 import { randomSecret } from "./system-secrets.js";
 import { nodeCompression, readHeapUsageRatio } from "./node-runtime.js";
 import { LiveResharding } from "./live-resharding.js";
+import { normalizeWriteMode } from "./primary-state.js";
 
 export { createObjectHookRegistry, httpPeer, shardMapFromHttp };
 
@@ -29,8 +30,8 @@ export async function startRestoreStatusServer({
   restoreStatus,
 } = {}) {
   const n = node || new CRDTNode({ storage: { compression: nodeCompression, readHeapUsageRatio } });
-  const server = createServer((req, res) => {
-    const url = new URL(req.url || "/", "http://localhost");
+  const server = createServer(guardRequest((req, res) => {
+    const url = requestUrl(req);
     if (url.pathname === "/health") {
       return json(res, 200, {
         ok: true,
@@ -52,7 +53,9 @@ export async function startRestoreStatusServer({
       error: "database is restoring",
       restore: restoreStatus?.snapshot?.() || null,
     }, { "retry-after": "5" });
-  });
+  }, (err) => {
+    if (!err?.status || err.status >= 500) console.error(`startup request failed: ${err?.stack || err?.message || "unknown error"}`);
+  }));
 
   await new Promise((resolve) => server.listen(port, resolve));
   return { server, port: server.address().port, close: () => new Promise((resolve) => {
@@ -78,6 +81,7 @@ export async function startServer({
   replication,
   restoreStatus,
   replicationHints,
+  writeMode,
   maxJsonBytes,
   imports,
   objectHooks,
@@ -89,6 +93,7 @@ export async function startServer({
 } = {}) {
   const handleCors = createCorsHandler(cors);
   const n = node || new CRDTNode({ storage: { compression: nodeCompression, readHeapUsageRatio } });
+  if (writeMode !== undefined) n.writeMode = normalizeWriteMode(writeMode);
   if (persistence && imports) persistence.imports = normalizeImportConfig(imports);
   const secret = normalizeClusterSecret(clusterSecret ?? auth?.clusterSecret ?? auth?.jwtSecret) || randomSecret();
   const guard = createMemoryGuard(memoryGuard);
@@ -138,15 +143,11 @@ export async function startServer({
   ];
   for (const iface of activeInterfaces) await registerInterface(iface, router, context);
 
-  const server = createServer(async (req, res) => {
-    try {
-      if (handleCors(req, res)) return;
-      if (await migration.request(req, () => router.handle(req, res))) return;
-      json(res, 404, { error: "not found" });
-    } catch (err) {
-      if (!res.writableEnded) json(res, err.status || 500, err.body || { error: err.message }, err.headers || {});
-    }
-  });
+  const server = createServer(guardRequest(async (req, res) => {
+    if (handleCors(req, res)) return;
+    if (await migration.request(req, () => router.handle(req, res))) return;
+    json(res, 404, { error: "not found" });
+  }));
   server.once("close", () => hookRunner.dispose());
 
   await new Promise((resolve) => server.listen(port, resolve));

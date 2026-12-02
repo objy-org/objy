@@ -909,7 +909,7 @@ class Collection {
   }
 
   validateWriteValue(value = {}) {
-    this._extractVector(value);
+    extractVector(value, this.vectorField);
     return value;
   }
 
@@ -1773,24 +1773,7 @@ class Collection {
   }
 
   _prepareStoredValue(value = {}) {
-    const extracted = this._extractVector(value);
-    return {
-      value: extracted.value,
-      vector: extracted.vector,
-    };
-  }
-
-  _extractVector(value = {}) {
-    const source = value || {};
-    if (!this.vectorField || !Object.prototype.hasOwnProperty.call(source, this.vectorField)) {
-      return { value: source, vector: { present: false } };
-    }
-
-    const { [this.vectorField]: rawVector, ...rest } = source;
-    if (rawVector === null) return { value: rest, vector: { present: true, remove: true } };
-    const vector = cloneVector(rawVector);
-    if (!vector) throw new TypeError(`${this.vectorField} must be an array of finite numbers`);
-    return { value: rest, vector: { present: true, value: vector } };
+    return extractVector(value, this.vectorField);
   }
 
   _applyVectorUpdate(id, vector) {
@@ -1906,6 +1889,19 @@ function createPhysicalStore(options = {}) {
   const engine = options.engine || "object";
   if (engine !== "object") throw new TypeError(`unsupported storage engine: ${engine}`);
   return new ObjectRowStore(options.object);
+}
+
+function extractVector(value = {}, field) {
+  const source = value || {};
+  if (!field || !Object.prototype.hasOwnProperty.call(source, field)) {
+    return { value: source, vector: { present: false } };
+  }
+
+  const { [field]: rawVector, ...rest } = source;
+  if (rawVector === null) return { value: rest, vector: { present: true, remove: true } };
+  const vector = cloneVector(rawVector);
+  if (!vector) throw new TypeError(`${field} must be an array of finite numbers`);
+  return { value: rest, vector: { present: true, value: vector } };
 }
 
 class RidBitmapQueue {
@@ -3289,11 +3285,15 @@ export class Store {
   }
 
   validateWriteValue(dbName, collName, value = {}) {
-    return this.collection(dbName, collName).validateWriteValue(value);
+    const collection = this.getCollection(dbName, collName);
+    if (collection) return collection.validateWriteValue(value);
+    const config = normalizeVectorConfig(this.collectionOptions.vector);
+    extractVector(value, config.enabled ? config.field : null);
+    return value;
   }
 
   preserveVector(dbName, collName, id, value = {}) {
-    return this.collection(dbName, collName).preserveVector(id, value);
+    return this.getCollection(dbName, collName)?.preserveVector(id, value) ?? value;
   }
 
   getVector(dbName, collName, id) {

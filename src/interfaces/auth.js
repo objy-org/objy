@@ -49,6 +49,7 @@ async function loginWithRouting(req, { auth, node, routing, database, collection
   const targetShard = routing.targetShard(req);
   if (targetShard) {
     routing.assertOwnsTargetShard(targetShard);
+    node.assertCanWriteShard(targetShard);
     return auth.loginFromUsers(
       database,
       collection,
@@ -58,7 +59,8 @@ async function loginWithRouting(req, { auth, node, routing, database, collection
     );
   }
 
-  for (const target of routing.queryTargets(database, collection).filter((candidate) => candidate.local)) {
+  const targets = routing.queryTargets(database, collection, { write: true });
+  for (const target of targets.filter((candidate) => candidate.local)) {
     const result = await auth.loginFromUsers(
       database,
       collection,
@@ -69,7 +71,7 @@ async function loginWithRouting(req, { auth, node, routing, database, collection
     if (result) return result;
   }
 
-  for (const target of routing.queryTargets(database, collection).filter((candidate) => !candidate.local)) {
+  for (const target of targets.filter((candidate) => !candidate.local)) {
     const remote = await routing.forwardToShard(req, target.shard, authPath(database, collection), {
       method: "POST",
       body: { username, password },
@@ -102,6 +104,7 @@ async function renewWithRouting(req, { auth, node, routing, database, collection
   const remote = await routing.forwardToShard(req, shard, renewPath(database, collection), {
     method: "POST",
     body: { refreshToken },
+    readOnly: true,
     retryStatuses: [409, 503],
   });
   if (remote.status === 200) return remote.body;

@@ -10,8 +10,8 @@ export function aggregateObjects(rows, spec, readValue = getPathValue) {
   return mergeAggregatePartials(aggregatePartialObjects(rows, spec, readValue), spec);
 }
 
-export function aggregateRows(rows, spec = {}) {
-  return isObjectDbAggregateSpec(spec) ? aggregateObjects(rows, spec) : aggregateLegacyObjects(rows, spec);
+export function aggregateRows(rows, spec = {}, readValue = getPathValue) {
+  return isObjectDbAggregateSpec(spec) ? aggregateObjects(rows, spec, readValue) : aggregateLegacyObjects(rows, spec, readValue);
 }
 
 export function aggregateLegacyObjects(rows, spec = {}, readValue = getPathValue) {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Store } from "./store.js";
 import { makeClock, nextTs, touch } from "./clock.js";
 import { DEFAULT_SHARD, GLOBAL_COLLECTION, GLOBAL_DATABASE, ShardMap } from "./shard-map.js";
@@ -17,11 +18,13 @@ import {
 } from "./references.js";
 import { createObjectId } from "./object-id.js";
 import { randomUUID, yieldToEventLoop } from "./runtime.js";
+import { normalizeWriteMode } from "./primary-state.js";
 
 export class CRDTNode {
-  constructor({ id = randomUUID(), url, clock, retainOps = 256, syncBatchSize = 1024, shardMap, storage, vector, operationLog = true } = {}) {
+  constructor({ id = randomUUID(), url, clock, retainOps = 256, syncBatchSize = 1024, shardMap, storage, vector, operationLog = true, writeMode } = {}) {
     this.id = id;
     this.url = normalizeUrl(url);
+    this.writeMode = normalizeWriteMode(writeMode);
     this.db = new Store({ ...(storage || {}), vector });
     this.clock = clock || makeClock(id);
     this.log = [];
@@ -75,8 +78,17 @@ export class CRDTNode {
     this._notifyChange({ kind: "ops", ops });
   }
 
-  _commitLocalOps(ops) {
+  _commitLocalOps(ops, conditions) {
     this.migration?.assertMutation();
+    if (this.writeMode === "primary") {
+      let checkedShard;
+      for (const op of ops) {
+        op.shard = this.shardForObject(op.db, op.coll, op.id);
+        if (op.shard !== checkedShard) this.assertCanWriteShard(op.shard);
+        checkedShard = op.shard;
+      }
+    }
+    if (conditions) this.assertObjectVersions(conditions);
     const logged = this._logOps(ops);
     const applied = this._applyOps(logged);
     this._notifyOps(applied);
@@ -105,7 +117,7 @@ export class CRDTNode {
     return ops.length && this.writeAdmission ? this.writeAdmission(apply, { bytes: ops.byteLength || 0, ...options }) : apply();
   }
 
-  _writeMany(db, coll, items) {
+  _writeMany(db, coll, items, conditions) {
     this.db.assertCollectionWritable(db, coll);
     return this._commitLocalOps((items || []).map(({ id, value }) => ({
       kind: Object.keys(value || {}).length ? "putObj" : "touch",
@@ -114,7 +126,7 @@ export class CRDTNode {
       id: String(id),
       value: this._prepareWriteValue(db, coll, value),
       ts: this.nextTs(),
-    })));
+    })), conditions);
   }
 
   insert(db, coll, obj) {
@@ -136,41 +148,41 @@ export class CRDTNode {
     return { items, ...this._writeMany(db, coll, items) };
   }
 
-  update(db, coll, id, obj) {
-    return this.updateMany(db, coll, [{ ...withoutObjectId(obj), _id: id }]).items[0]?._id || id;
+  update(db, coll, id, obj, conditions) {
+    return this.updateMany(db, coll, [{ ...withoutObjectId(obj), _id: id }], conditions).items[0]?._id || id;
   }
 
-  replace(db, coll, id, obj) {
-    this.replaceManyCount(db, coll, [{ ...withoutObjectId(obj), _id: id }]);
+  replace(db, coll, id, obj, conditions) {
+    this.replaceManyCount(db, coll, [{ ...withoutObjectId(obj), _id: id }], conditions);
     return this.has(db, coll, id) ? String(id) : id;
   }
 
-  remove(db, coll, id) {
-    return this.removeMany(db, coll, [id]).deleted === 1;
+  remove(db, coll, id, conditions) {
+    return this.removeMany(db, coll, [id], conditions).deleted === 1;
   }
 
-  replaceMany(db, coll, objects) {
-    const items = this._commitReplaceMany(db, coll, objects);
+  replaceMany(db, coll, objects, conditions) {
+    const items = this._commitReplaceMany(db, coll, objects, conditions);
     return {
       replaced: items.length,
       items: this.getMany(db, coll, items.map((item) => item._id)),
     };
   }
 
-  replaceManyCount(db, coll, objects) {
-    return this._commitReplaceMany(db, coll, objects).length;
+  replaceManyCount(db, coll, objects, conditions) {
+    return this._commitReplaceMany(db, coll, objects, conditions).length;
   }
 
-  _commitReplaceMany(db, coll, objects) {
+  _commitReplaceMany(db, coll, objects, conditions) {
     const items = normalizeObjectsWithIds(objects);
     this._writeMany(db, coll, items.map((object) => ({
       id: object._id,
       value: this.db.preserveVector(db, coll, object._id, withoutObjectId(object)),
-    })));
+    })), conditions);
     return items;
   }
 
-  updateMany(db, coll, objects) {
+  updateMany(db, coll, objects, conditions) {
     const items = normalizeObjectsWithIds(objects).map((object) => {
       const current = this.get(db, coll, object._id) || { _id: object._id };
       return {
@@ -178,14 +190,14 @@ export class CRDTNode {
         value: this.db.preserveVector(db, coll, object._id, { ...withoutObjectId(current), ...withoutObjectId(object) }),
       };
     });
-    this._writeMany(db, coll, items.map((item) => ({ id: item._id, value: item.value })));
+    this._writeMany(db, coll, items.map((item) => ({ id: item._id, value: item.value })), conditions);
     return {
       updated: items.length,
       items: this.getMany(db, coll, items.map((item) => item._id)),
     };
   }
 
-  removeMany(db, coll, ids) {
+  removeMany(db, coll, ids, conditions) {
     const skipped = [];
     const ops = [];
     const normalized = normalizeIds(ids);
@@ -196,12 +208,36 @@ export class CRDTNode {
       }
       ops.push({ kind: "delObj", db, coll, id, ts: this.nextTs() });
     }
-    const { applied } = this._commitLocalOps(ops);
+    const { applied } = this._commitLocalOps(ops, conditions);
     return {
       deleted: applied.length,
       ids: applied.map((op) => op.id),
       skipped,
     };
+  }
+
+  objectVersion(db, coll, id) {
+    const key = String(id);
+    const meta = this.db.getCollection(db, coll)?.meta.get(key);
+    if (!meta?.ts || meta.deleted || (this.migration && !this.migration.visible(db, coll, key))) return null;
+    // One lazy process epoch prevents restored timestamps from revalidating old tokens.
+    this.versionEpoch ||= randomUUID();
+    return createHash("sha256").update(JSON.stringify([
+      this.versionEpoch, this.shardMap.topology?.id, db, coll, key, meta.ts.c, meta.ts.n,
+      this.lifecycle?.ticket({ database: db, collection: coll }) || [],
+    ])).digest("base64url");
+  }
+
+  assertObjectVersions(conditions) {
+    if (this.writeMode !== "primary") {
+      throw Object.assign(new Error("CAS requires cluster.writeMode primary"), { status: 400 });
+    }
+    for (const { database, collection, id, version } of conditions) {
+      this.assertCanWriteShard(this.shardForObject(database, collection, id));
+      if (!version || this.objectVersion(database, collection, id) !== version) {
+        throw Object.assign(new Error("object version does not match; read the object again"), { status: 412 });
+      }
+    }
   }
 
   get(db, coll, id, options = {}) {
@@ -803,12 +839,27 @@ export class CRDTNode {
 
   isPrimaryForShard(shard = DEFAULT_SHARD) {
     if (!this.url) return true;
-    const peers = this.peersForShard(shard);
-    return !peers.length || this._isSelfPeer(peers[0]);
+    const primary = this.shardMap.primaryFor(shard);
+    return !primary || this._isSelfPeer(primary);
   }
 
-  routingPeersForShard(shard = DEFAULT_SHARD) {
-    return this.peersForShard(shard).filter((peer) => peer.url && !this._isSelfPeer(peer));
+  canWriteShard(shard = DEFAULT_SHARD) {
+    if (this.writeMode !== "primary") return this.ownsShard(shard);
+    const primary = this.shardMap.primaryFor(shard);
+    return primary ? this._isSelfPeer(primary) : this.shardMap.shards.size === 0;
+  }
+
+  assertCanWriteShard(shard) {
+    if (!this.canWriteShard(shard)) {
+      throw Object.assign(new Error(`writes for shard ${shard} require its first peer`), { status: 503, code: "WRITE_PRIMARY_REQUIRED" });
+    }
+  }
+
+  routingPeersForShard(shard = DEFAULT_SHARD, { write = false } = {}) {
+    const primary = write && this.writeMode === "primary";
+    const peers = primary ? [this.shardMap.primaryFor(shard)].filter(Boolean) : this.peersForShard(shard);
+    return peers
+      .filter((peer) => peer.url && !this._isSelfPeer(peer));
   }
 
   replaceShardMap(shardMap) {
@@ -977,7 +1028,7 @@ export class CRDTNode {
   }
 
   _isSelfPeer(peer) {
-    return normalizeUrl(peer.url) === this.url || peer.nodeId === this.id || peer.key === this.id;
+    return Boolean(this.url && normalizeUrl(peer.url) === this.url) || peer.nodeId === this.id || peer.key === this.id;
   }
 
   _scope(database, collection, shard) {

@@ -18,6 +18,7 @@
     "enabled": true
   },
   "cluster": {
+    "writeMode": "multiwriter",
     "syncMs": 2500,
     "forwardTimeoutMs": 60000,
     "replicationTimeoutMs": 60000,

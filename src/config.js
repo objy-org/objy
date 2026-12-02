@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { normalizeAuthConfig } from "./auth.js";
 import { normalizeVectorConfig } from "./vector.js";
+import { normalizeWriteMode } from "./primary-state.js";
 
 export const DEFAULT_CONFIG_PATH = "objydb.config.json";
 export const DEFAULT_DATA_PREFIX = "objydb";
@@ -57,6 +58,7 @@ export function normalizeConfig(config = {}, configPath = null, overrides = {}, 
     vector: normalizeVectorConfig(config.vector),
     memoryGuard: normalizeMemoryGuardConfig(config.memoryGuard),
     cluster: {
+      writeMode: normalizeWriteMode(config.cluster?.writeMode),
       syncMs: positiveInt(config.cluster?.syncMs, 2500),
       forwardTimeoutMs: positiveInt(config.cluster?.forwardTimeoutMs, 60_000),
       replicationTimeoutMs: positiveInt(config.cluster?.replicationTimeoutMs, 60_000),

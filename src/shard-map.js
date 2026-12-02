@@ -52,10 +52,11 @@ export class ShardMap {
   }
 
   peersFor(shard = DEFAULT_SHARD) {
-    return uniquePeers([
-      ...this._peersFor(DEFAULT_SHARD),
-      ...this._peersFor(shard),
-    ]);
+    return this._peersFor(shard);
+  }
+
+  primaryFor(shard = DEFAULT_SHARD) {
+    return this._getShard(shard)?.peers.values().next().value || null;
   }
 
   shardForObject(database, collection, objectId) {

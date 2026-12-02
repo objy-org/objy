@@ -4,6 +4,7 @@ import { accessTokenFromRequest } from "./auth.js";
 import { CLUSTER_SECRET_HEADER, clusterSecretFromRequest, clusterSecretMatches, normalizeClusterSecret } from "./cluster-secret.js";
 import { NDJSON_CONTENT_TYPE, ndjsonReadable } from "./ndjson.js";
 import { MAX_QUERY_PAGE_SIZE } from "./query.js";
+import { CAS_READ_HEADER, CAS_CONDITION_HEADER } from "./object-cas.js";
 import { mergeOrdered, objectOrder } from "./order.js";
 import { combineQueryPaths, publicAggregatePath, publicReadPath, QUERY_PATH_HEADER } from "./query-planner.js";
 
@@ -31,6 +32,12 @@ export class ShardRequestRouter {
     return clusterSecretMatches(clusterSecretFromRequest(req), this.clusterSecret);
   }
 
+  subrequest(req) {
+    const headers = { ...req.headers };
+    for (const name of [FORWARDED_HEADER, TARGET_SHARD_HEADER, ADMIN_APPLY_HEADER, CAS_READ_HEADER, CAS_CONDITION_HEADER]) delete headers[name];
+    return Object.assign(Object.create(req), { headers, cas: null });
+  }
+
   shardForObject(database, collection, id) {
     return this.node.shardForObject(database, collection, id);
   }
@@ -42,9 +49,10 @@ export class ShardRequestRouter {
   shouldHandleObjectLocally(req, database, collection, id) {
     const shard = this.shardForObject(database, collection, id);
     this.assertTargetShardMatches(req, shard);
-    if (this.ownsShard(shard)) return true;
+    const readOnly = (req.method === "GET" || req.method === "HEAD") && !req.cas;
+    if (readOnly ? this.ownsShard(shard) : this.node.canWriteShard(shard)) return true;
     if (this.isForwarded(req)) {
-      throw httpError(409, `forward target does not own shard ${shard}`);
+      throw httpError(409, `forward target cannot handle shard ${shard}`);
     }
     return false;
   }
@@ -62,11 +70,11 @@ export class ShardRequestRouter {
       if (!group) {
         group = {
           shard,
-          local: this.ownsShard(shard),
+          local: this.node.canWriteShard(shard),
           items: [],
         };
         if (!group.local && this.isForwarded(req)) {
-          throw httpError(409, `forward target does not own shard ${shard}`);
+          throw httpError(409, `forward target cannot write shard ${shard}`);
         }
         groups.set(shard, group);
       }
@@ -344,12 +352,12 @@ export class ShardRequestRouter {
       .filter(Boolean);
   }
 
-  queryTargets(database, collection) {
+  queryTargets(database, collection, { write = false } = {}) {
     const shards = this.node.shardMap.shardsForCollection(database, collection);
     if (!shards.length) return [{ shard: null, local: true }];
     return shards.map((shard) => ({
       shard,
-      local: this.ownsShard(shard),
+      local: write ? this.node.canWriteShard(shard) : this.ownsShard(shard),
     }));
   }
 
@@ -377,7 +385,7 @@ export class ShardRequestRouter {
     readOnly = method === "GET",
     timeoutMs,
   } = {}) {
-    const peers = this.node.routingPeersForShard(shard);
+    const peers = this.node.routingPeersForShard(shard, { write: !readOnly || Boolean(req.cas) });
     if (!peers.length) throw httpError(503, `no remote peer available for shard ${shard}`);
 
     let last = null;
@@ -406,7 +414,7 @@ export class ShardRequestRouter {
     readOnly = false,
     timeoutMs,
   } = {}) {
-    const peers = this.node.routingPeersForShard(shard);
+    const peers = this.node.routingPeersForShard(shard, { write: !readOnly });
     if (!peers.length) throw httpError(503, `no remote peer available for shard ${shard}`);
 
     let last = null;
@@ -437,7 +445,7 @@ export class ShardRequestRouter {
     readOnly = method === "GET",
     timeoutMs,
   } = {}) {
-    const peers = this.node.routingPeersForShard(shard);
+    const peers = this.node.routingPeersForShard(shard, { write: !readOnly });
     if (!peers.length) throw httpError(503, `no remote peer available for shard ${shard}`);
 
     let last = null;
@@ -742,6 +750,9 @@ function forwardedHeaders(req, shard, hasBody, clusterSecret) {
   const token = accessTokenFromRequest(req);
   if (token) headers.authorization = `Bearer ${token}`;
   if (req.headers.prefer) headers.prefer = req.headers.prefer;
+  for (const name of [CAS_READ_HEADER, CAS_CONDITION_HEADER]) {
+    if (req.headers[name] !== undefined) headers[name] = req.headers[name];
+  }
   if (hasBody) headers["content-type"] = "application/json";
   return headers;
 }

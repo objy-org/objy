@@ -1,5 +1,8 @@
 import { createRequire } from "node:module";
+import { isObjectDbAggregateSpec, normalizeAggregateSpec } from "./aggregate.js";
 import { accountAuthority, normalizeCollectionPermissions, normalizePermissions } from "./permissions.js";
+import { getPathValue } from "./query.js";
+import { isReference } from "./references.js";
 import { randomSecret } from "./system-secrets.js";
 
 const require = createRequire(import.meta.url);
@@ -98,6 +101,7 @@ export class AuthService {
       ...rest,
       _id: _id || user.username,
     };
+    if (this.node.writeMode === "primary" && !this.node.canWriteShard(this.node.shardForObject(GLOBAL_DATABASE, USERS_COLLECTION, object._id))) return null;
     const exists = () => this.node.has(GLOBAL_DATABASE, USERS_COLLECTION, object._id)
       || this.findUserByUsername(GLOBAL_DATABASE, USERS_COLLECTION, object.username);
     if (exists()) return null;
@@ -367,7 +371,7 @@ export class AuthService {
 
   redactObject(database, collection, object) {
     if (!object) return object;
-    return redactSensitiveValue(object);
+    return redactSensitiveValue(object, true);
   }
 
   redactObjects(database, collection, objects) {
@@ -381,9 +385,52 @@ export class AuthService {
     return this.redactObject(database, collection, result);
   }
 
+  assertAggregateReadable(spec) {
+    const assertPath = (path) => {
+      if (path != null && String(path).split(".")[0] === "password") {
+        throw httpError(403, "aggregation cannot read top-level password");
+      }
+    };
+    if (isObjectDbAggregateSpec(spec)) {
+      const { groupBy, fields } = normalizeAggregateSpec(spec);
+      for (const path of groupBy) assertPath(path);
+      for (const { operand } of fields) assertPath(operand);
+    } else {
+      assertPath(spec?.groupBy);
+      for (const metric of ["sum", "avg", "min", "max"]) {
+        const paths = spec?.[metric];
+        for (const path of Array.isArray(paths) ? paths : [paths]) assertPath(path);
+      }
+    }
+  }
+
+  readAggregateValue(object, path) {
+    let value = object;
+    let objectRoot = true;
+    for (const key of String(path).split(".")) {
+      if (objectRoot && key === "password") throw httpError(403, "aggregation cannot read top-level password");
+      if (!value || typeof value !== "object") return undefined;
+      objectRoot = isReference(value) && key === "object";
+      value = value[key];
+    }
+    if (objectRoot && value && Object.hasOwn(value, "password")) {
+      throw httpError(403, "aggregation result contains top-level password");
+    }
+    return value;
+  }
+
+  assertAggregateResultReadable(result) {
+    // Row keys are output aliases, not stored field names. Inspect only their values.
+    for (const row of Array.isArray(result) ? result : [result]) {
+      for (const value of Object.values(row || {})) {
+        if (containsProtectedPassword(value)) throw httpError(403, "aggregation result contains top-level password");
+      }
+    }
+  }
+
   redactUser(user) {
     if (!user) return user;
-    const { password, ...safe } = user;
+    const safe = redactSensitiveValue(user, true);
     if (safe.permissions !== undefined) safe.permissions = normalizePermissions(safe.permissions);
     if (safe.collectionPermissions !== undefined) {
       safe.collectionPermissions = normalizeCollectionPermissions(safe.collectionPermissions);
@@ -452,6 +499,14 @@ class DisabledAuthService {
   redactResult(_database, _collection, result) {
     return result;
   }
+
+  assertAggregateReadable() {}
+
+  readAggregateValue(object, path) {
+    return getPathValue(object, path);
+  }
+
+  assertAggregateResultReadable() {}
 }
 
 export function accessTokenFromRequest(req) {
@@ -467,15 +522,27 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function redactSensitiveValue(value) {
-  if (Array.isArray(value)) return value.map(redactSensitiveValue);
+function redactSensitiveValue(value, objectRoot = false) {
+  if (Array.isArray(value)) return value.map((item) => redactSensitiveValue(item, objectRoot));
   if (!isPlainObject(value)) return value;
   const out = {};
+  const reference = isReference(value);
   for (const [key, item] of Object.entries(value)) {
-    if (key === "password" || key === "_vec") continue;
-    out[key] = redactSensitiveValue(item);
+    if (objectRoot && key === "password") continue;
+    out[key] = redactSensitiveValue(item, reference && key === "object");
   }
   return out;
+}
+
+function containsProtectedPassword(value, objectRoot = false) {
+  if (!value || typeof value !== "object") return false;
+  if (objectRoot && Object.hasOwn(value, "password")) return true;
+  const reference = isReference(value);
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    if (containsProtectedPassword(value[key], reference && key === "object")) return true;
+  }
+  return false;
 }
 
 function optionalString(value) {

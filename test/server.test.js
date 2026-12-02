@@ -1255,7 +1255,7 @@ test("user collection permission lists grant object read and write by name", asy
     assert.equal((await editor.del(`${articles}/new`)).status, 204);
     assert.equal((await editor.post(drafts, { _id: "draft" })).status, 201);
     assert.equal((await editor.get(`${drafts}/draft`)).status, 403);
-    assert.equal((await editor.patch(`${drafts}/draft`, { $set: { status: "done" } })).status, 200);
+    assert.equal((await editor.patch(`${drafts}/draft`, { $set: { status: "done" } })).status, 403);
     assert.equal((await editor.del(`${drafts}/draft`)).status, 204);
     assert.equal((await editor.post(media, { _id: "new" })).status, 403);
     assert.equal((await editor.patch(`${media}/m`, { $set: { owner: "changed" } })).status, 403);

@@ -70,6 +70,7 @@ test("normalizes a single-node config with runtime defaults", () => {
     retryAfterMs: 1000,
   });
   assert.equal(config.cluster.syncMs, 2500);
+  assert.equal(config.cluster.writeMode, "multiwriter");
   assert.equal(config.cluster.forwardTimeoutMs, 60000);
   assert.equal(config.cluster.replicationTimeoutMs, 60000);
   assert.deepEqual(config.cluster.hints, {
@@ -99,6 +100,17 @@ test("normalizes a single-node config with runtime defaults", () => {
     maxRecordBytes: 4 * 1024 * 1024,
     maxOpsPerRecord: 1000,
   });
+});
+
+test("write mode is a single explicit cluster setting", () => {
+  for (const writeMode of ["multiwriter", "primary"]) {
+    assert.equal(normalizeConfig({ node: { id: "a" }, cluster: { writeMode } }).cluster.writeMode, writeMode);
+    assert.equal(new CRDTNode({ writeMode }).writeMode, writeMode);
+  }
+  for (const writeMode of ["auto", "PRIMARY", "", false, null]) {
+    assert.throws(() => normalizeConfig({ node: { id: "a" }, cluster: { writeMode } }), /cluster.writeMode/);
+    assert.throws(() => new CRDTNode({ writeMode }), /cluster.writeMode/);
+  }
 });
 
 test("object is the only configurable storage engine", () => {
