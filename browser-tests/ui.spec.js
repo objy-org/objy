@@ -239,13 +239,24 @@ test('dark theme keeps text, controls and selection readable at desktop and mobi
       await expect(page.getByRole('combobox', { name: 'Filter field', exact: true })).toBeVisible();
       await page.getByRole('combobox', { name: 'Aggregation', exact: true }).selectOption('$sum');
       const direction = page.getByRole('combobox', { name: 'Sort direction', exact: true });
-      await direction.selectOption('-1');
-      expect(await direction.evaluate(element => {
-        const style = getComputedStyle(element), context = document.createElement('canvas').getContext('2d');
-        context.font = `${style.fontSize} ${style.fontFamily}`;
-        return context.measureText(element.selectedOptions[0].textContent).width
-          + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) + 24 <= element.clientWidth;
-      })).toBe(true);
+      for (const fontFamily of ['', 'monospace']) {
+        await direction.evaluate((element, font) => { element.style.fontFamily = font; }, fontFamily);
+        for (const value of ['1', '-1']) {
+          await direction.selectOption(value);
+          const size = await direction.evaluate(element => {
+            const style = getComputedStyle(element), context = document.createElement('canvas').getContext('2d');
+            context.font = `${style.fontSize} ${style.fontFamily}`;
+            return {
+              required: context.measureText(element.selectedOptions[0].textContent).width
+                + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) + 24,
+              available: element.clientWidth,
+            };
+          });
+          expect(size.required, `${viewport.width}px, ${fontFamily || 'system font'}, direction ${value}`)
+            .toBeLessThanOrEqual(size.available);
+        }
+      }
+      await direction.evaluate(element => { element.style.fontFamily = ''; });
       expect(await page.locator('.modal').evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await page.screenshot({ path: testInfo.outputPath(`contrast-builder-${viewport.width}.png`), fullPage: true });

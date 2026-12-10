@@ -211,7 +211,7 @@ objy-data-explorer {
   .builder-filter { grid-template-columns:minmax(0,1fr) 100px 24px; }
   .builder-filter input[aria-label="Value"] { grid-column:1/3; grid-row:2; }
   .builder-filter button { grid-column:3; grid-row:1/3; }
-  .builder-row { grid-template-columns:repeat(2,minmax(0,1fr)); row-gap:5px; }
+  .builder-row { grid-template-columns:minmax(0,1fr); row-gap:5px; }
   .builder-row > span:first-child { grid-column:1/-1; }
 }
 .confirm-name { margin-top: 20px; }
