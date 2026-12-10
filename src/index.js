@@ -130,6 +130,7 @@ const state = await startServer({
   port: restoreServer.port,
   maxJsonBytes: config.server.maxJsonBytes,
   cors: config.server.cors,
+  trustedProxies: config.server.trustedProxies,
   node,
   shardMapStore,
   auth: config.auth,

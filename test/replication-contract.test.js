@@ -104,7 +104,7 @@ for (const target of [-1, null, NaN, Infinity, "8"]) {
 for (const streaming of [false, true]) {
   test(`${streaming ? "NDJSON" : "JSON"} catch-up accepts scoped sequence gaps and valid empty results`, async (t) => {
     const pulls = [];
-    const { node, peer } = replica(t, async (after) => {
+    const { node, peer, acks } = replica(t, async (after) => {
       pulls.push(after);
       const ops = after === 7 ? [operation(9)] : [];
       return { node: "source", lastSeq: 12, ...(streaming ? { opBatches: (async function* () { yield ops; })() } : { ops }) };
@@ -112,7 +112,26 @@ for (const streaming of [false, true]) {
     assert.equal(await node.syncPeer(peer, undefined, { until: { source: 12 } }), 1);
     assert.deepEqual(pulls, [7, 9]);
     assert.equal(node.lastSeen.get("source"), 12);
+    assert.deepEqual(acks, [9, 12]);
     assert.equal(node.get("db", "items", "row-9").score, 9);
+  });
+}
+
+for (const streaming of [false, true]) {
+  test(`${streaming ? "NDJSON" : "JSON"} advances past stale writes without resurrecting deleted objects`, async (t) => {
+    const { node, peer, acks } = replica(t, async () => ({ node: "source", lastSeq: 9,
+      ...(streaming ? { opBatches: (async function* () { yield []; yield [operation(8)]; yield []; yield [operation(9)]; })() }
+        : { ops: [operation(8), operation(9)] }),
+    }));
+    node.applyRemote("seed", [
+      operation(1, { from: "seed", id: "row-8", ts: { c: 100, n: "seed" }, value: { score: 100 } }),
+      operation(2, { from: "seed", id: "row-9", kind: "delObj", ts: { c: 101, n: "seed" } }),
+    ]);
+    assert.equal(await node.syncPeer(peer, undefined, { until: { source: 9 } }), 0);
+    assert.equal(node.lastSeen.get("source"), 9);
+    assert.deepEqual(acks, streaming ? [8, 9] : [9]);
+    assert.equal(node.get("db", "items", "row-8").score, 100);
+    assert.equal(node.get("db", "items", "row-9"), undefined);
   });
 }
 
@@ -155,6 +174,72 @@ test("an out-of-order streamed batch cannot acknowledge its invalid suffix", asy
   assert.deepEqual(acks, [8]);
   assert.equal(node.count("db", "items"), 1);
 });
+
+test("failed batch admission preserves the applied prefix and retries from it", async (t) => {
+  const pulls = [];
+  const { node, peer, acks } = replica(t, async (after) => {
+    pulls.push(after);
+    return { node: "source", lastSeq: 9, opBatches: (async function* () {
+      if (after < 8) yield [operation(8)];
+      yield [operation(9)];
+    })() };
+  });
+  let admit = false;
+  node.writeAdmission = async (apply) => {
+    if (!admit && node.lastSeen.get("source") === 8) throw new Error("admission failed");
+    return apply();
+  };
+  await assert.rejects(() => node.syncPeer(peer), /admission failed/);
+  assert.equal(node.lastSeen.get("source"), 8);
+  assert.deepEqual(acks, [8]);
+  assert.equal(node.count("db", "items"), 1);
+  admit = true;
+  assert.equal(await node.syncPeer(peer, undefined, { until: { source: 9 } }), 1);
+  assert.deepEqual(pulls, [7, 8]);
+  assert.equal(node.lastSeen.get("source"), 9);
+  assert.deepEqual(acks, [8, 9]);
+  assert.equal(node.count("db", "items"), 2);
+});
+
+for (const durableThrough of [null, -1, 1.5, "8", NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 13]) {
+  test(`invalid durable cursor ${String(durableThrough)} fails before recovery`, async (t) => {
+    const { node, peer, acks } = replica(t, async () => ({ status: 410, node: "source", lastSeq: 12, durableThrough }));
+    node.setLogTruncatedHandler(async () => { assert.fail("invalid responses must fail before recovery"); });
+    await assert.rejects(() => node.syncPeer(peer), { code: "INVALID_REPLICATION_RESPONSE" });
+    assert.equal(node.lastSeen.get("source"), 7);
+    assert.deepEqual(acks, []);
+    assert.equal(node.count("db", "items"), 0);
+  });
+}
+
+for (const durableThrough of [undefined, 0]) {
+  test(`recovery with durable cursor ${String(durableThrough)} uses actual scoped progress`, async (t) => {
+    const scope = { database: "db", collection: "items", shard: "default" };
+    const cursor = "source|db/items/default";
+    const pulls = [];
+    const { node, peer, acks } = replica(t, async (after) => {
+      pulls.push(after);
+      return after === 7 ? { status: 410, node: "source", lastSeq: 12, durableThrough }
+        : { node: "source", lastSeq: 12, ops: [] };
+    });
+    node.lastSeen.set(cursor, 7);
+    node.setLogTruncatedHandler(async () => ({ applied: node.applyRemote("source", [operation(9)], cursor) }));
+    assert.equal(await node.syncPeer(peer, scope, { until: { source: 12 } }), 1);
+    assert.deepEqual(pulls, [7, 9]);
+    assert.equal(node.lastSeen.get(cursor), 12);
+    assert.equal(node.lastSeen.get("source"), 7);
+    assert.deepEqual(acks, [12]);
+    assert.equal(node.get("db", "items", "row-9").score, 9);
+  });
+
+  test(`recovery with durable cursor ${String(durableThrough)} cannot invent progress`, async (t) => {
+    const { node, peer, acks } = replica(t, async () => ({ status: 410, node: "source", lastSeq: 12, durableThrough }));
+    node.setLogTruncatedHandler(async () => ({ applied: 0 }));
+    await assert.rejects(() => node.syncPeer(peer), { code: "LOG_TRUNCATED" });
+    assert.equal(node.lastSeen.get("source"), 7);
+    assert.deepEqual(acks, []);
+  });
+}
 
 test("bounded catch-up accepts the existing 410 durable recovery proof", async (t) => {
   const { node, peer } = replica(t, async () => ({ status: 410, node: "source", lastSeq: 12, durableThrough: 12 }));

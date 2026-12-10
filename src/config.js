@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { normalizeAuthConfig } from "./auth.js";
 import { normalizeVectorConfig } from "./vector.js";
 import { normalizeWriteMode } from "./primary-state.js";
+import { normalizeTrustedProxies } from "./login-limit.js";
 
 export const DEFAULT_CONFIG_PATH = "objydb.config.json";
 export const DEFAULT_DATA_PREFIX = "objydb";
@@ -50,6 +51,7 @@ export function normalizeConfig(config = {}, configPath = null, overrides = {}, 
       port,
       maxJsonBytes: positiveInt(serverConfig.maxJsonBytes, DEFAULT_MAX_JSON_BYTES),
       cors: serverConfig.cors ?? false,
+      trustedProxies: normalizeTrustedProxies(serverConfig.trustedProxies),
     },
     imports: normalizeImportConfig(config.imports),
     plugins: config.plugins ?? [],

@@ -173,12 +173,12 @@ Durable S3 example, not defaults. Create the bucket first; use a distinct prefix
 | Section | What it controls |
 | --- | --- |
 | `node` | Unique `id`, reachable `url`, recent-log bound `retainOps` (default 256), and pull limit `syncBatchSize` (default 1024). |
-| `server` | HTTP `port` (default 8080), `cors`, and JSON request limits. |
+| `server` | HTTP `port` (default 8080), `cors`, JSON request limits, and optional `trustedProxies` IP addresses for login client-IP detection. |
 | `storage` | Object engine and automatic, bounded value dictionaries. `object` is the default and only built-in engine. |
 | `files` | Private blobs; `off` by default. `s3` inherits `persistence.s3`, with optional `files.s3` overrides. |
 | `memoryGuard` | RSS-based write admission; disabled by default. Uses per-process `limitMb` or detected container/host memory. |
 | `cluster` | Write mode, initial `shardMap`, shared map storage, replication hints, `syncMs` (default 2500), and forwarding/replication timeouts (both 60000). |
-| `auth` | JWT lifetimes and initial-user options. Enabled by default; missing secrets are generated. |
+| `auth` | JWT lifetimes, initial-user options, and `loginLimit`. Enabled by default; missing secrets are generated. |
 | `persistence` | S3 connection, namespace, acknowledgement, journals, snapshots, and retention. Defaults: `mode: "off"`, `ack: "memory"`. |
 | `imports` | Bounded write admission: `maxBulkObjects`, `maxBulkBytes`, `maxObjectBytes`, `maxPendingPersistenceBytes`, `persistenceWaitMs`, and `retryAfterMs`. |
 | `plugins`, `vector` | Code-registered extensions and vector-index settings. |
@@ -526,6 +526,23 @@ Non-admin users have no access unless granted permissions. Object-level rules li
 Collection writes do not grant account administration. Only an authorized admin can change account authority (`admin`, `role`, `permissions`, `collectionPermissions`, `tokenVersion`) or activate objects carrying it. Users need read and update access to change their own credentials, or delete access to remove their account; changing others requires an admin. Ownership matches database, collection, and `_id`. Non-account objects may use those names as business fields. Checks cover every public write format after hooks, not restore/replication.
 
 Checks use current fields, not another authorization index. Non-admin writes may decompress cold credentials; admin writes skip this check.
+
+### Login Protection
+
+Enabled by default; adjust the budgets in the same JSON config:
+
+```json
+{
+  "auth": { "loginLimit": { "windowMs": 60000, "perIp": 30, "perAccount": 10 } },
+  "server": { "trustedProxies": [] }
+}
+```
+
+Each IP and database/collection/username gets its own window, starting with its first attempt. Every attempt consumes the applicable budgets before hashing, including successful logins. Exhaustion returns `429` and `Retry-After`, without prolonging the window or revoking tokens. Renewal is not throttled. Login bodies are capped at 16 KiB independently of throttling; a smaller `server.maxJsonBytes` still applies. `auth.loginLimit: false` disables throttling explicitly.
+
+Counters are local to each ingress node: no S3 writes, replication, or persistence. At most 10,000 IP/account entries are retained together. New identities receive `429` if the table is full; active counters are not evicted to admit them. Expired entries are reclaimed on access and in bounded steps during subsequent attempts, without a timer. With no traffic, expired entries can remain until another request or process exit.
+
+By default only the connection's IP is used; client-supplied forwarding headers are ignored. Behind a reverse proxy, list only its actual IP addresses in `server.trustedProxies` (for example `["127.0.0.1", "::1"]` for a local proxy). `X-Forwarded-For` is walked from right to left until an untrusted hop; the proxy must append or replace it correctly. Shared IPs otherwise share a budget. A targeted attack can temporarily throttle legitimate account logins too; valid access tokens and renewal remain usable. Budgets multiply across ingress nodes and reset on restart. This is bounded login throttling, not cluster-wide or volumetric attack protection.
 
 ## Persistence and Recovery
 

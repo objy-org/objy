@@ -35,7 +35,8 @@
   },
   "auth": {
     "accessTokenTtlSeconds": 3600,
-    "refreshTokenTtlSeconds": 1209600
+    "refreshTokenTtlSeconds": 1209600,
+    "loginLimit": { "windowMs": 60000, "perIp": 30, "perAccount": 10 }
   },
   "persistence": {
     "mode": "off",

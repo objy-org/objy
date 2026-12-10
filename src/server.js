@@ -90,6 +90,7 @@ export async function startServer({
   interfaces = [],
   useDefaultInterfaces = true,
   cors = false,
+  trustedProxies = [],
 } = {}) {
   const handleCors = createCorsHandler(cors);
   const n = node || new CRDTNode({ storage: { compression: nodeCompression, readHeapUsageRatio } });
@@ -127,6 +128,7 @@ export async function startServer({
     replicationScheduler: scheduler,
     imports,
     objectHooks: hookRunner,
+    trustedProxies,
   });
   const migration = new LiveResharding({ node: n, shardMapStore, persistence, replication: scheduler,
     secret, memoryGuard: guard, timeoutMs: forwardTimeoutMs || 60_000 });
@@ -202,6 +204,7 @@ export function createInterfaceContext({
   replicationScheduler,
   imports,
   objectHooks,
+  trustedProxies = [],
 }) {
   const durableWrite = durability || {
     afterWrite: () => persistence?.afterWrite?.() || Promise.resolve({ records: 0, ops: 0 }),
@@ -221,6 +224,7 @@ export function createInterfaceContext({
     restoreStatus,
     routing: new ShardRequestRouter({ node, forwardTimeoutMs, clusterSecret }),
     objectHooks,
+    trustedProxies,
     replicationScheduler,
     durability: {
       ...durableWrite,

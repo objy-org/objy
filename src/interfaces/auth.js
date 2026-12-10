@@ -1,12 +1,21 @@
-import { json, readJson, remoteHttpError } from "../http-router.js";
+import { DEFAULT_MAX_BODY_BYTES, json, readJson, remoteHttpError } from "../http-router.js";
+import { LoginLimiter, MAX_LOGIN_BODY_BYTES } from "../login-limit.js";
 
 export function createAuthInterface() {
   return {
     name: "auth",
-    register(router, { auth, node, routing }) {
+    register(router, { auth, node, routing, trustedProxies }) {
+      const limiter = auth.enabled && auth.config?.loginLimit !== false
+        ? new LoginLimiter(auth.config?.loginLimit, { trustedProxies }) : null;
       router.post("/api/:database/:collection/auth", async (req, res) => {
         try {
+          const external = limiter && !routing.isForwarded(req);
+          if (external) limiter.ip(req);
+          if (auth.enabled) req.maxBodyBytes = Math.min(req.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES, MAX_LOGIN_BODY_BYTES);
           const body = await readJson(req);
+          if (external && typeof body?.username === "string" && body.username.length) {
+            limiter.account(req.params.database, req.params.collection, body.username);
+          }
           const result = await loginWithRouting(req, {
             auth,
             node,
@@ -19,6 +28,7 @@ export function createAuthInterface() {
           if (!result) return json(res, 401, { error: "invalid username or password" });
           json(res, 200, result);
         } catch (err) {
+          if (!req.complete) res.shouldKeepAlive = false;
           json(res, err.status || 500, err.body || { error: err.message }, err.headers || {});
         }
       });

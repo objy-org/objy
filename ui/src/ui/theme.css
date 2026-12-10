@@ -1,20 +1,24 @@
 /* Shared by the standalone explorer and dialogs. */
 :root {
   color-scheme: dark;
-  --canvas: #181818;
-  --surface: #222222;
-  --surface-hover: #2d2d2d;
-  --ink: #e7e7e7;
-  --secondary: #b8b8b8;
-  --muted: #929292;
-  --line: #343434;
-  --accent: #c4c4c4;
-  --accent-hover: #d6d6d6;
-  --accent-fill: #c4c4c42b;
-  --selection: #474747;
-  --scrollbar: #484848;
-  --accent-ink: #202020;
-  --wash: #333333;
+  --canvas: #222426;
+  --surface: #2a2d2f;
+  --surface-hover: #353a3c;
+  --ink: #d7dfd9;
+  --secondary: #bdc7c0;
+  --muted: #adb8b0;
+  --line: #3d4446;
+  --control-border: #7c8984;
+  --accent: #a1beac;
+  --accent-hover: #b1cdbb;
+  --accent-fill: #a1beac1f;
+  --selection: #394e40;
+  --scrollbar: #6e7c73;
+  --accent-ink: #17281d;
+  --wash: #33483c;
+  --danger: #f0aaa5;
+  --warning: #e4c58e;
+  --warning-fill: #e4c58e26;
   background: var(--canvas);
   color: var(--ink);
   scrollbar-color: var(--scrollbar) transparent;
@@ -24,5 +28,5 @@ body {
 }
 ::selection {
   background: var(--selection);
-  color: #f2f2f2;
+  color: var(--ink);
 }

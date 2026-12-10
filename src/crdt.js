@@ -536,7 +536,7 @@ export class CRDTNode {
         let seen = this.lastSeen.get(remoteKey) || 0;
         // Only the writer can establish that its complete durable stream was
         // flushed before recovery. A trimmed RAM log alone proves nothing.
-        if (restored && Number.isSafeInteger(res.durableThrough) && res.durableThrough >= 0) {
+        if (restored && res.durableThrough !== undefined) {
           seen = Math.max(seen, res.durableThrough);
           this.lastSeen.set(remoteKey, seen);
         }
@@ -564,7 +564,6 @@ export class CRDTNode {
         total += await this.applyRemoteBatch(remoteId, ops, remoteKey, options);
         received += ops.length;
         seen = next;
-        this.lastSeen.set(remoteKey, Math.max(this.lastSeen.get(remoteKey) || 0, seen));
         await this._ack(peer, seen, scope, options);
       }
       if (!received) {

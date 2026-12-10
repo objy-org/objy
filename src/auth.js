@@ -4,6 +4,7 @@ import { accountAuthority, normalizeCollectionPermissions, normalizePermissions 
 import { getPathValue } from "./query.js";
 import { isReference } from "./references.js";
 import { randomSecret } from "./system-secrets.js";
+import { normalizeLoginLimitConfig } from "./login-limit.js";
 
 const require = createRequire(import.meta.url);
 const JWT = require("./lib/jwt.cjs");
@@ -24,6 +25,7 @@ export function normalizeAuthConfig(config = {}) {
     accessTokenTtlSeconds: positiveInt(config.accessTokenTtlSeconds, DEFAULT_ACCESS_TTL_SECONDS),
     refreshTokenTtlSeconds: positiveInt(config.refreshTokenTtlSeconds, DEFAULT_REFRESH_TTL_SECONDS),
     clockToleranceSeconds: positiveInt(config.clockToleranceSeconds, 0),
+    loginLimit: normalizeLoginLimitConfig(config.loginLimit),
     users: Array.isArray(config.users) ? config.users : [],
   };
 }

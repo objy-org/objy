@@ -148,3 +148,120 @@ test('attachments open native image, text and PDF tabs through authenticated dow
     await backend.close();
   }
 });
+
+test('dark theme keeps text, controls and selection readable at desktop and mobile sizes', async ({ page }, testInfo) => {
+  const { testServer } = await import('../ui/tests/helpers/server.mjs');
+  const backend = await testServer({ auth: { enabled: true },
+    environment: { OBJYDB_ADMIN_PASSWORD: 'theme-test-only' } });
+  try {
+    const node = backend.runtime.node;
+    node.createCollection('inventory', 'assets');
+    node.insertMany('inventory', 'assets', Array.from({ length: 250 }, (_, index) => ({
+      _id: `asset-${String(index).padStart(3, '0')}`,
+      name: ['ThinkPad X1 Carbon', 'Studio Display', 'MacBook Pro'][index % 3],
+      status: index % 4 ? 'active' : 'maintenance',
+      category: ['laptop', 'display', 'workstation'][index % 3],
+      cost: 800 + index * 17,
+      owner: { name: 'Alex Morgan', department: 'Engineering' },
+    })));
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.goto(backend.url);
+    await page.locator('#connection-control').click();
+    await page.locator('[name=username]').fill('admin');
+    await page.locator('[name=password]').fill('theme-test-only');
+    await page.locator('.modal [type=submit]').click();
+    await expect(page.locator('.modal')).toHaveCount(0);
+    await page.getByRole('treeitem', { name: 'inventory, database', exact: true }).click();
+    await page.getByRole('treeitem', { name: 'assets, collection', exact: true }).click();
+    await page.getByRole('option', { name: 'asset-000', exact: true }).click();
+
+    const expectCollectionIndent = async () => {
+      const database = await page.getByRole('treeitem', { name: 'inventory, database', exact: true }).locator('.label').boundingBox();
+      const collection = await page.getByRole('treeitem', { name: 'assets, collection', exact: true }).locator('.label').boundingBox();
+      expect(collection.x - database.x).toBeGreaterThanOrEqual(24);
+      expect(collection.width).toBeGreaterThan(30);
+    };
+    await expectCollectionIndent();
+
+    const contrasts = await page.evaluate(() => {
+      const root = document.querySelector('objy-data-explorer').shadowRoot;
+      const luminance = (color) => color.match(/[\d.]+/g).slice(0, 3).map(Number)
+        .map(value => value / 255).map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4)
+        .reduce((sum, value, index) => sum + value * [.2126, .7152, .0722][index], 0);
+      const contrast = (foreground, background) => {
+        const values = [luminance(foreground), luminance(background)].sort((a, b) => b - a);
+        return (values[0] + .05) / (values[1] + .05);
+      };
+      const background = (element) => {
+        for (let current = element; current; current = current.parentElement || current.getRootNode().host) {
+          const color = getComputedStyle(current).backgroundColor;
+          if (color !== 'rgba(0, 0, 0, 0)' && color !== 'transparent') return color;
+        }
+        return getComputedStyle(document.documentElement).backgroundColor;
+      };
+      const text = selector => {
+        const element = root.querySelector(selector);
+        return contrast(getComputedStyle(element).color, background(element));
+      };
+      const input = root.querySelector('.query-input'), inputStyle = getComputedStyle(input);
+      const run = root.querySelector('[data-run-query]');
+      return {
+        selectedPreview: text('.object-row[aria-selected="true"] .object-preview'),
+        selectedLabel: text('.object-row[aria-selected="true"] .object-label'),
+        selectedCount: text('.node[aria-selected="true"] .count'),
+        preview: text('.object-row[aria-selected="false"] .object-preview'),
+        editor: text('.json'),
+        placeholder: contrast(getComputedStyle(input, '::placeholder').color, background(input)),
+        inputBorder: contrast(inputStyle.borderTopColor, background(input.parentElement)),
+        runIcon: contrast(getComputedStyle(run).color, background(run)),
+      };
+    });
+    for (const [name, value] of Object.entries(contrasts))
+      expect(value, `${name} contrast`).toBeGreaterThanOrEqual(name === 'inputBorder' ? 3 : 4.5);
+    await expect(page.locator('.object-row').first()).toHaveCSS('height', '52px');
+    await expect(page.locator('.object-row[aria-selected="true"]')).not.toHaveCSS('box-shadow', 'none');
+    await page.getByRole('textbox', { name: 'JSON query', exact: true }).focus();
+    await expect(page.getByRole('textbox', { name: 'JSON query', exact: true })).toHaveCSS('outline-width', '2px');
+    await page.keyboard.press('Tab');
+    const run = page.getByRole('button', { name: 'Run query', exact: true });
+    await run.focus();
+    await expect(run).toBeFocused();
+    await expect(run).toHaveCSS('outline-width', '2px');
+    await expect(run).toHaveCSS('outline-color', 'rgb(23, 40, 29)');
+    await page.getByRole('textbox', { name: 'JSON query', exact: true }).focus();
+    await page.screenshot({ path: testInfo.outputPath('contrast-desktop.png'), fullPage: true });
+
+    for (const viewport of [{ width: 390, height: 844 }, { width: 320, height: 720 }]) {
+      await page.setViewportSize(viewport);
+      await expect(page.getByRole('textbox', { name: 'JSON for asset-000', exact: true })).toBeVisible();
+      await expectCollectionIndent();
+      await page.getByRole('button', { name: 'Query builder', exact: true }).click();
+      await expect(page.getByRole('combobox', { name: 'Filter field', exact: true })).toBeVisible();
+      await page.getByRole('combobox', { name: 'Aggregation', exact: true }).selectOption('$sum');
+      const direction = page.getByRole('combobox', { name: 'Sort direction', exact: true });
+      await direction.selectOption('-1');
+      expect(await direction.evaluate(element => {
+        const style = getComputedStyle(element), context = document.createElement('canvas').getContext('2d');
+        context.font = `${style.fontSize} ${style.fontFamily}`;
+        return context.measureText(element.selectedOptions[0].textContent).width
+          + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) + 24 <= element.clientWidth;
+      })).toBe(true);
+      expect(await page.locator('.modal').evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await page.screenshot({ path: testInfo.outputPath(`contrast-builder-${viewport.width}.png`), fullPage: true });
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await page.screenshot({ path: testInfo.outputPath(`contrast-mobile-${viewport.width}.png`), fullPage: true });
+    }
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    for (let loaded = 100; loaded <= 250; loaded += 50) {
+      await page.getByRole('button', { name: 'Load more', exact: true }).click();
+      await expect(page.locator(`[aria-label="${loaded} loaded of 250 results"]`)).toBeVisible();
+    }
+    await page.getByRole('option', { name: 'asset-000', exact: true }).focus();
+    await page.keyboard.press('End');
+    await expect(page.getByRole('option', { name: 'asset-249', exact: true })).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'JSON for asset-249', exact: true })).toBeVisible();
+    expect(await page.locator('.object-row').count()).toBeLessThan(200);
+    await expect(page.locator('.object-row').first()).toHaveCSS('height', '52px');
+  } finally { await backend.close(); }
+});

@@ -66,6 +66,10 @@ Top-level passwords are hashed on write. With authentication enabled, public obj
 
 Password inputs are plaintext, even if hash-like, limited to 1024 UTF-8 bytes. Hashing uses salted PBKDF2-HMAC-SHA256 (600,000 iterations); login durably upgrades weaker hashes. Work is asynchronous and bounded; overload returns `503` / `Retry-After`.
 
+Public login attempts are throttled before password verification: by default, 30 per IP and 10 per database/collection/username in independent 60-second windows starting with the first attempt. Successful attempts count too. Exceeding either budget returns `429` with `Retry-After`; rejected attempts do not extend the window. Login JSON bodies are limited to 16 KiB, or the smaller configured server limit. Existing success responses and token renewal are unchanged.
+
+Limits apply per ingress node, reset on restart, and do not persist or replicate counters. Authenticated cluster forwarding is counted only at ingress. See [login protection configuration](DB.md#login-protection), including trusted proxies and shared-IP considerations.
+
 Access tokens remain valid until expiry, even after account deletion or permission changes. Renewal reloads the current user and permissions; it fails if the account is missing or its `tokenVersion` changed.
 
 ### Login

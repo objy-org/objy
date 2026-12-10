@@ -61,9 +61,9 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function fixture(t, options = {}) {
+async function fixture(t, { loginLimit, ...options } = {}) {
   const state = await startServer({
-    auth: { jwtSecret: "password-tests", users: [{ _id: "admin", username: "admin", password: "root", admin: true }] },
+    auth: { jwtSecret: "password-tests", loginLimit, users: [{ _id: "admin", username: "admin", password: "root", admin: true }] },
     environment: {}, bootstrapLogger: null, ...options,
   });
   const base = `http://127.0.0.1:${state.port}`;
@@ -355,8 +355,8 @@ test("hook-injected credentials and multipart objects use ordinary password prep
   }
 });
 
-test("login overload is bounded while ordinary reads and writes keep running", async (t) => {
-  const { node, auth, call, login } = await fixture(t);
+test("hashing overload remains bounded with login throttling disabled while ordinary CRUD keeps running", async (t) => {
+  const { node, auth, call, login } = await fixture(t, { loginLimit: false });
   node.insertManyCount("app", "users", [{ _id: "account", username: "account", password: await hashPassword("secret") }]);
   const objects = Array.from({ length: 10000 }, (_, i) => ({ _id: String(i), payload: "ordinary data" }));
   assert.equal(await auth.hashWritePasswords(objects), objects);
