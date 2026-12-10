@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createServer as createNetServer } from "node:net";
+import { startTestServers, closeTestServers } from "./helpers/servers.js";
 import { CRDTNode } from "../src/crdt.js";
 import { createObjectHookRegistry, createObjectHookRunner, normalizeObjectHooksMeta } from "../src/object-hooks.js";
 import { MemoryObjectStorage } from "../src/object-storage.js";
@@ -226,28 +226,22 @@ test("hook-mutated writes are revalidated before storage", async (t) => {
 });
 
 test("sharded fan-out runs hooks once on ingress and rejects spoofed forward markers", async (t) => {
-  const ports = await Promise.all([freePort(), freePort()]);
-  const urls = ports.map((port) => `http://localhost:${port}`);
-  const shardMap = {
-    shards: {
-      "shard-a": { peers: [{ url: urls[0] }] },
-      "shard-b": { peers: [{ url: urls[1] }] },
-    },
-  };
   const calls = [0, 0];
   const registries = calls.map((_, index) => createObjectHookRegistry().register("count", async (_context, next) => {
     calls[index]++;
     await next();
   }));
-  const nodes = urls.map((url, index) => new CRDTNode({ id: `hook-node-${index}`, url }));
-  const states = await Promise.all(nodes.map((node, index) => startServer({
-    port: ports[index],
+  const nodes = calls.map((_, index) => new CRDTNode({ id: `hook-node-${index}` }));
+  const states = await startTestServers(nodes.map((node, index) => ({
     node,
-    shardMap,
     auth: AUTH,
     objectHooks: registries[index],
-  })));
-  t.after(() => Promise.all(states.map(closeServer)));
+  })), (urls) => ({ shards: {
+    "shard-a": { peers: [{ url: urls[0] }] },
+    "shard-b": { peers: [{ url: urls[1] }] },
+  } }));
+  t.after(() => closeTestServers(states));
+  const urls = states.map((state) => state.url);
   const token = await login(urls[0]);
   const client = api(urls[0], token);
   await client.post("/api/databases", { name: "app" });
@@ -340,14 +334,6 @@ async function ndjson(base, token, method, path, objects) {
     body: `${objects.map((object) => JSON.stringify(object)).join("\n")}\n`,
   });
   return { status: response.status, body: await response.json().catch(() => null) };
-}
-
-async function freePort() {
-  const server = createNetServer();
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = server.address().port;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
 }
 
 function idForShard(node, database, collection, shard, prefix) {

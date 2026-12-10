@@ -15,6 +15,7 @@ import { ShardRequestRouter } from "../src/shard-router.js";
 import { ShardMapStore } from "../src/shard-map-store.js";
 import { createRestoreStatus } from "../src/restore-status.js";
 import { nodeCompression } from "../src/node-runtime.js";
+import { startTestServers, closeTestServers } from "./helpers/servers.js";
 
 const TEST_AUTH = {
   jwtSecret: "test-jwt-secret",
@@ -158,14 +159,6 @@ function headerValue(headers, name) {
   return headers[name] || headers[name.toLowerCase()];
 }
 
-async function freePort() {
-  const server = createNetServer();
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = server.address().port;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
-
 function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -180,80 +173,36 @@ async function waitFor(check, timeoutMs = 1000) {
 }
 
 async function startRoutedTwoShardCluster(options = {}) {
-  const portA = await freePort();
-  const portB = await freePort();
-  const urlA = `http://localhost:${portA}`;
-  const urlB = `http://localhost:${portB}`;
-  const shardMap = {
-    shards: {
-      "shard-a": { peers: [{ url: urlA }] },
-      "shard-b": { peers: [{ url: urlB }] },
-    },
-  };
-  const nodeA = new CRDTNode({ id: "route-a", url: urlA });
-  const nodeB = new CRDTNode({ id: "route-b", url: urlB });
-  const persistence = (node) => options.storage ? new PersistenceManager({ node, storage: options.storage, flushMs: 0, snapshotMs: 0 }) : undefined;
-  const a = await startTestServer({
-    port: portA,
-    node: nodeA,
-    persistence: persistence(nodeA),
-    shardMap,
-    ...(options.a || {}),
-  });
-  const b = await startTestServer({
-    port: portB,
-    node: nodeB,
-    persistence: persistence(nodeB),
-    shardMap,
-    ...(options.b || {}),
-  });
-  return { a, b, urlA, urlB };
+  const [a, b] = await startTestServers(["a", "b"].map((suffix) => {
+    const node = new CRDTNode({ id: `route-${suffix}` });
+    const persistence = options.storage ? new PersistenceManager({ node, storage: options.storage, flushMs: 0, snapshotMs: 0 }) : undefined;
+    return { node, persistence, auth: TEST_AUTH, ...options[suffix] };
+  }), ([urlA, urlB]) => ({ shards: {
+    "shard-a": { peers: [{ url: urlA }] },
+    "shard-b": { peers: [{ url: urlB }] },
+  } }));
+  return { a, b, urlA: a.url, urlB: b.url };
 }
 
 async function startMultiOwnedShardCluster() {
-  const portA = await freePort();
-  const portB = await freePort();
-  const urlA = `http://localhost:${portA}`;
-  const urlB = `http://localhost:${portB}`;
-  const shardMap = {
-    shards: {
-      "shard-a": { peers: [{ url: urlA }] },
-      "shard-b": { peers: [{ url: urlA }] },
-      "shard-c": { peers: [{ url: urlB }] },
-    },
-  };
-  const a = await startTestServer({
-    port: portA,
-    node: new CRDTNode({ id: "multi-a", url: urlA }),
-    shardMap,
-  });
-  const b = await startTestServer({
-    port: portB,
-    node: new CRDTNode({ id: "multi-b", url: urlB }),
-    shardMap,
-  });
-  return { a, b, urlA, urlB };
+  const [a, b] = await startTestServers(["a", "b"].map((suffix) => ({
+    node: new CRDTNode({ id: `multi-${suffix}` }), auth: TEST_AUTH,
+  })), ([urlA, urlB]) => ({ shards: {
+    "shard-a": { peers: [{ url: urlA }] },
+    "shard-b": { peers: [{ url: urlA }] },
+    "shard-c": { peers: [{ url: urlB }] },
+  } }));
+  return { a, b, urlA: a.url, urlB: b.url };
 }
 
 async function startReplicatedTwoShardCluster() {
-  const ports = await Promise.all([freePort(), freePort(), freePort(), freePort()]);
-  const urls = ports.map((port) => `http://localhost:${port}`);
-  const shardMap = {
-    shards: {
-      "shard-a": { peers: [{ url: urls[0] }, { url: urls[1] }] },
-      "shard-b": { peers: [{ url: urls[2] }, { url: urls[3] }] },
-    },
-  };
-  const servers = await Promise.all(urls.map((url, index) => startTestServer({
-    port: ports[index],
-    node: new CRDTNode({
-      id: `replica-${index}`,
-      url,
-      storage: { compression: nodeCompression },
-    }),
-    shardMap,
-  })));
-  return { servers, urlA: urls[0] };
+  const servers = await startTestServers(Array.from({ length: 4 }, (_, index) => ({
+    node: new CRDTNode({ id: `replica-${index}`, storage: { compression: nodeCompression } }), auth: TEST_AUTH,
+  })), (urls) => ({ shards: {
+    "shard-a": { peers: [{ url: urls[0] }, { url: urls[1] }] },
+    "shard-b": { peers: [{ url: urls[2] }, { url: urls[3] }] },
+  } }));
+  return { servers, urlA: servers[0].url };
 }
 
 function idForShard(node, database, collection, shard, prefix) {
@@ -2091,7 +2040,7 @@ test("streamed NDJSON bulk CRUD splits chunks by shard", async () => {
   try {
     const session = await login(urlA);
     global.fetch = async (url, init = {}) => {
-      if (String(url).startsWith(`http://localhost:${b.port}/api/`)) {
+      if (String(url).startsWith(`${b.url}/api/`)) {
         forwarded.push({
           method: init.method || "GET",
           contentType: headerValue(init.headers, "content-type"),
@@ -2324,20 +2273,16 @@ test("sharded sorted pages beyond the public cap agree across nodes and index pa
   }
 });
 
-test("schema writes tolerate unavailable peers except for destructive collection drops", async () => {
-  const port = await freePort();
-  const url = `http://localhost:${port}`;
-  const offlineUrl = `http://127.0.0.1:${await freePort()}`;
-  const shardMap = {
-    shards: {
-      "shard-a": { peers: [{ url }, { url: offlineUrl }] },
-    },
-  };
-  const s = await startTestServer({
-    port,
-    node: new CRDTNode({ id: "schema-fanout", url }),
-    shardMap,
-  });
+test("schema writes tolerate unavailable peers except for destructive collection drops", async (t) => {
+  // Keep the unavailable endpoint reserved so another parallel test cannot claim its port.
+  const offline = createNetServer((socket) => socket.destroy());
+  t.after(() => new Promise((resolve) => offline.close(resolve)));
+  await new Promise((resolve, reject) => { offline.once("error", reject); offline.listen(0, "127.0.0.1", resolve); });
+  const offlineUrl = `http://127.0.0.1:${offline.address().port}`;
+  const [s] = await startTestServers([{ node: new CRDTNode({ id: "schema-fanout" }), auth: TEST_AUTH }], ([url]) => ({
+    shards: { "shard-a": { peers: [{ url }, { url: offlineUrl }] } },
+  }));
+  const url = s.url;
   try {
     const session = await login(url);
     const c = api(url, session.accessToken);
@@ -2373,7 +2318,7 @@ test("schema writes tolerate unavailable peers except for destructive collection
     assert.equal(deletedDb.status, 503, JSON.stringify(deletedDb.body));
     assert.ok(s.node.getDatabaseMeta("offline_schema"));
   } finally {
-    s.server.close();
+    await closeTestServers([s]);
   }
 });
 
@@ -3052,27 +2997,10 @@ test("replication across two HTTP nodes", async () => {
 });
 
 test("replication hints wake shard replicas through the existing pull path", async () => {
-  const portA = await freePort();
-  const portB = await freePort();
-  const urlA = `http://localhost:${portA}`;
-  const urlB = `http://localhost:${portB}`;
-  const shardMap = {
-    shards: {
-      default: { peers: [{ url: urlA }, { url: urlB }] },
-    },
-  };
-  const a = await startTestServer({
-    port: portA,
-    node: new CRDTNode({ id: "hint-a", url: urlA }),
-    shardMap,
-    replicationHints: { debounceMs: 0 },
-  });
-  const b = await startTestServer({
-    port: portB,
-    node: new CRDTNode({ id: "hint-b", url: urlB }),
-    shardMap,
-    replicationHints: { debounceMs: 0 },
-  });
+  const [a, b] = await startTestServers(["a", "b"].map((suffix) => ({
+    node: new CRDTNode({ id: `hint-${suffix}` }), auth: TEST_AUTH, replicationHints: { debounceMs: 0 },
+  })), (urls) => ({ shards: { default: { peers: urls.map((url) => ({ url })) } } }));
+  const urlA = a.url;
 
   try {
     const session = await login(urlA);
@@ -3088,31 +3016,15 @@ test("replication hints wake shard replicas through the existing pull path", asy
     assert.equal(b.replication.status().hintsReceived, 1);
     assert.equal(b.replication.status().pullSyncs, 1);
   } finally {
-    a.server.close();
-    b.server.close();
+    await closeTestServers([a, b]);
   }
 });
 
 test("replication hint route requires cluster secret and known shard peer", async () => {
-  const portA = await freePort();
-  const portB = await freePort();
-  const urlA = `http://localhost:${portA}`;
-  const urlB = `http://localhost:${portB}`;
-  const shardMap = {
-    shards: {
-      default: { peers: [{ url: urlA }, { url: urlB }] },
-    },
-  };
-  const a = await startTestServer({
-    port: portA,
-    node: new CRDTNode({ id: "hint-auth-a", url: urlA }),
-    shardMap,
-  });
-  const b = await startTestServer({
-    port: portB,
-    node: new CRDTNode({ id: "hint-auth-b", url: urlB }),
-    shardMap,
-  });
+  const [a, b] = await startTestServers(["a", "b"].map((suffix) => ({
+    node: new CRDTNode({ id: `hint-auth-${suffix}` }), auth: TEST_AUTH,
+  })), (urls) => ({ shards: { default: { peers: urls.map((url) => ({ url })) } } }));
+  const urlA = a.url, urlB = b.url;
 
   try {
     const anonymous = await fetch(`${urlB}/replicate/hint`, {
@@ -3129,8 +3041,7 @@ test("replication hint route requires cluster secret and known shard peer", asyn
     });
     assert.equal(unknown.status, 403);
   } finally {
-    a.server.close();
-    b.server.close();
+    await closeTestServers([a, b]);
   }
 });
 

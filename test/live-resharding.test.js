@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:net";
 import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
 import { CRDTNode } from "../src/crdt.js";
 import { PersistenceManager } from "../src/persistence.js";
@@ -16,6 +15,7 @@ import { TOPOLOGY_HEADER } from "../src/live-resharding.js";
 import { LiveResharding } from "../src/live-resharding.js";
 import { Readable } from "node:stream";
 import { nodeCompression } from "../src/node-runtime.js";
+import { startTestServers, closeTestServers, waitForTestServer } from "./helpers/servers.js";
 
 const SECRET = "migration-test";
 const headers = { "content-type": "application/json", "x-objydb-cluster-secret": SECRET };
@@ -23,43 +23,28 @@ const headers = { "content-type": "application/json", "x-objydb-cluster-secret":
 export async function clusterFixture(t, { shards = 2, replicas = 1, spare = 1, storage = new MemoryObjectStorage(), ack = "localWal", hooks, auth = false, timeoutMs = 1000, writeMode = "multiwriter" } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "objy-live-"));
   const nodes = [];
-  const urls = [];
-  for (let i = 0; i < shards * replicas + spare; i++) {
-    const port = createServer();
-    await new Promise((resolve) => port.listen(0, "127.0.0.1", resolve));
-    urls.push(`http://127.0.0.1:${port.address().port}`);
-    await new Promise((resolve) => port.close(resolve));
-  }
-  const desired = (count, copies = replicas) => ({ shards: Object.fromEntries(Array.from({ length: count }, (_, i) =>
-    [`s${String(i).padStart(3, "0")}`, { peers: urls.slice(i * copies, i * copies + copies).map((url) => ({ url })) }])) });
-  const initial = normalizeShardMap(desired(shards));
+  t.after(async () => {
+    try { await closeTestServers(nodes); }
+    finally { await rm(dir, { recursive: true, force: true }); }
+  });
   for (let i = 0; i < shards * replicas + spare; i++) {
     const node = new CRDTNode({ id: `live-${i}`, retainOps: 4, syncBatchSize: 128, writeMode, storage: { compression: nodeCompression } });
     const persistence = new PersistenceManager({ node, storage, prefix: "live", durable: true,
       flushMs: 0, snapshotMs: 0, opBatchSize: 1_000_000, ack, localWal: { mode: "on", dir },
       imports: { maxPendingPersistenceBytes: 128 * 1024 * 1024 } });
-    const mapStore = new ShardMapStore({ storage, prefix: "live", durable: true, node });
+    const shardMapStore = new ShardMapStore({ storage, prefix: "live", durable: true, node });
     persistence.start();
-    node.url = urls[i];
-    const state = await startServer({ port: Number(new URL(urls[i]).port), node, shardMap: initial, persistence, shardMapStore: mapStore, auth, objectHooks: hooks,
+    const [state] = await startTestServers([{ node, persistence, shardMapStore, auth, objectHooks: hooks,
       files: new FileService({ storage, prefix: "files" }), environment: { OBJYDB_ADMIN_PASSWORD: "test-password" },
-      clusterSecret: SECRET, forwardTimeoutMs: timeoutMs, bootstrapLogger: null });
-    node.url = `http://127.0.0.1:${state.port}`;
-    nodes.push({ ...state, persistence, mapStore, url: node.url });
+      clusterSecret: SECRET, forwardTimeoutMs: timeoutMs, bootstrapLogger: null }]);
+    nodes.push({ ...state, mapStore: shardMapStore });
   }
-  await nodes[0].mapStore.save(initial);
+  const urls = nodes.map((state) => state.url);
+  const desired = (count, copies = replicas) => ({ shards: Object.fromEntries(Array.from({ length: count }, (_, i) =>
+    [`s${String(i).padStart(3, "0")}`, { peers: urls.slice(i * copies, i * copies + copies).map((url) => ({ url })) }])) });
+  const initial = normalizeShardMap(desired(shards));
   for (const state of nodes) state.node.replaceShardMap(shardMapFromHttp(initial, state.node.id, { secret: SECRET }));
-  t.after(async () => {
-    await Promise.all(nodes.map((state) => state.migration.stop()));
-    for (const state of nodes) {
-      await state.replication.stop();
-      state.server.closeAllConnections();
-      await new Promise((resolve) => state.server.close(resolve));
-      await state.persistence.stop().catch(() => {});
-      state.node.db.dispose();
-    }
-    await rm(dir, { recursive: true, force: true });
-  });
+  await nodes[0].mapStore.save(initial);
   const restart = async (index) => {
     const previous = nodes[index];
     await previous.migration.stop();
@@ -81,6 +66,8 @@ export async function clusterFixture(t, { shards = 2, replicas = 1, spare = 1, s
       environment: { OBJYDB_ADMIN_PASSWORD: "test-password" }, clusterSecret: SECRET, forwardTimeoutMs: timeoutMs, bootstrapLogger: null });
     previous.node.db.dispose();
     Object.assign(previous, state, { persistence, mapStore });
+    // A restart shares the test process's HTTP pool; wait out stale keep-alive sockets.
+    await waitForTestServer(previous, timeoutMs);
     return previous;
   };
   return { nodes, storage, desired, dir, restart };
@@ -98,6 +85,13 @@ async function waitFor(check, message = "condition", timeout = 15_000) {
     assert.ok(Date.now() < end, `${message} timed out`);
     await sleep(5);
   }
+}
+
+function migrationGate(migration) {
+  let release;
+  const promise = new Promise((resolve) => { release = resolve; });
+  migration.abort.signal.addEventListener("abort", release, { once: true });
+  return { promise, release };
 }
 
 async function resize(nodes, desired) {
@@ -121,6 +115,45 @@ async function assertRestored(nodes, storage, expected) {
     node.db.dispose();
   }
 }
+
+test("cluster fixture cleans up listeners when its initial map publication fails", async (t) => {
+  const storage = new MemoryObjectStorage();
+  const failure = new Error("injected initial map publication failure");
+  const put = storage.put.bind(storage);
+  let cleanup, urls = [];
+  t.after(async () => {
+    await cleanup?.();
+    for (const url of urls) await assert.rejects(fetch(`${url}/health`, { signal: AbortSignal.timeout(1000) }));
+  });
+  storage.put = async (key, body, type) => {
+    if (key.includes("cluster/shard-map.json")) {
+      urls = Object.values(JSON.parse(body).shardMap.shards).flatMap(({ peers }) => peers.map(({ url }) => url));
+      throw failure;
+    }
+    return put(key, body, type);
+  };
+  await assert.rejects(clusterFixture({ after: (close) => { cleanup = close; } }, { storage, spare: 0 }), (error) => error === failure);
+  assert.equal(typeof cleanup, "function");
+  assert.equal(urls.length, 2);
+});
+
+test("stopping a test migration releases an injected copy gate without waiting for later cleanup hooks", { timeout: 5000 }, async (t) => {
+  const { nodes, desired } = await clusterFixture(t);
+  await request(nodes[0], "POST", "/api/test/items/object", { _id: "held-copy", value: 1 });
+  const donor = nodes[0].migration;
+  const { promise } = migrationGate(donor);
+  const distribute = donor._distribute.bind(donor);
+  let entered = false;
+  donor._distribute = async (...args) => {
+    if (args[2] === "base") { entered = true; await promise; }
+    return distribute(...args);
+  };
+  assert.equal((await request(nodes[0], "PUT", "/cluster/shards", desired(3))).status, 202);
+  await waitFor(() => entered);
+  await donor.stop();
+  assert.ok(donor.abort.signal.aborted);
+  assert.equal(donor.running, null);
+});
 
 test("jump routing matches the published algorithm and moves only the appended/tail bucket", () => {
   const reference = (seed, buckets) => {
@@ -193,10 +226,8 @@ test("CAS stays atomic during live copying and rejects old writer tokens after g
   };
   const initial = await cas(3, "GET");
   assert.equal(initial.status, 200);
-  let release;
-  const blocked = new Promise((resolve) => { release = resolve; });
-  t.after(() => release());
   const donor = nodes[0].migration;
+  const { promise: blocked, release } = migrationGate(donor);
   const distribute = donor._distribute.bind(donor);
   let copying = false;
   donor._distribute = async (...args) => {
@@ -245,10 +276,8 @@ test("copy keeps the source view authoritative and captures writes and deletes f
   const { nodes, storage, desired } = await clusterFixture(t, { shards: 1, replicas: 2, spare: 2 });
   const originals = Array.from({ length: 600 }, (_, i) => ({ _id: `item-${i}`, value: i, password: `ordinary-field-${i}` }));
   for (const state of nodes.slice(0, 2)) state.node.insertManyCount("test", "items", originals);
-  let release;
-  const blocked = new Promise((resolve) => { release = resolve; });
-  t.after(() => release());
   const donor = nodes[0].migration;
+  const { promise: blocked, release } = migrationGate(donor);
   const distribute = donor._distribute.bind(donor);
   let entered = false;
   donor._distribute = async (...args) => {
@@ -625,9 +654,7 @@ test("appending to the returned map preserves bucket order, and removing a middl
 test("long-running NDJSON imports admit batches independently across a handover", async (t) => {
   const { nodes, desired } = await clusterFixture(t, { timeoutMs: 10_000 });
   for (const state of nodes.slice(0, 2)) state.node.createCollection("test", "items");
-  let release;
-  const held = new Promise((resolve) => { release = resolve; });
-  t.after(() => release());
+  const { promise: held, release } = migrationGate(nodes[0].migration);
   const body = Readable.from((async function* () {
     for (let i = 0; i < 10_000; i++) yield JSON.stringify({ _id: `stream-${i}`, score: i }) + "\n";
     await held;
@@ -646,11 +673,10 @@ test("long-running NDJSON imports admit batches independently across a handover"
 
 test("handover drain has a bounded timeout and resumes safely after an outstanding request ends", async (t) => {
   const { nodes, desired } = await clusterFixture(t);
-  let release;
-  const pending = { promise: new Promise((resolve) => { release = resolve; }) };
+  const { promise, release } = migrationGate(nodes[0].migration);
+  const pending = { promise };
   nodes[0].migration.requests.add(pending);
   nodes[0].migration.timeoutMs = 10;
-  t.after(() => release());
   await request(nodes[0], "PUT", "/cluster/shards", desired(3));
   await nodes[0].migration.running;
   assert.match(nodes[0].migration.lastError.message, /drain timed out/);
@@ -809,9 +835,8 @@ for (const victim of [0, 1]) {
 test("concurrent topology submissions coalesce the same job and reject a competing map", async (t) => {
   const { nodes, desired } = await clusterFixture(t);
   await request(nodes[0], "POST", "/api/test/items/object", { _id: "one-job", score: 12 });
-  let release, entered = false;
-  const held = new Promise((resolve) => { release = resolve; });
-  t.after(() => release());
+  let entered = false;
+  const { promise: held, release } = migrationGate(nodes[0].migration);
   const distribute = nodes[0].migration._distribute.bind(nodes[0].migration);
   nodes[0].migration._distribute = async (...args) => { if (args[2] === "base") { entered = true; await held; } return distribute(...args); };
   assert.equal((await request(nodes[0], "PUT", "/cluster/shards", desired(3))).status, 202);

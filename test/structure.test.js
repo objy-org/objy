@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createServer as createNetServer } from "node:net";
+import { startTestServers, closeTestServers } from "./helpers/servers.js";
 import { CRDTNode } from "../src/crdt.js";
 import { MemoryObjectStorage } from "../src/object-storage.js";
 import { PersistenceManager } from "../src/persistence.js";
@@ -157,21 +157,16 @@ test("HTTP reads expose structure after physical filtering and paging", async (t
 });
 
 test("sharded fan-out keeps virtual values out of remote filtering", async (t) => {
-  const ports = await Promise.all([freePort(), freePort()]);
-  const urls = ports.map((port) => `http://localhost:${port}`);
-  const shardMap = {
+  const states = await startTestServers(Array.from({ length: 2 }, (_, index) => ({
+    node: new CRDTNode({ id: `structure-shard-${index}` }), auth: AUTH,
+  })), (urls) => ({
     shards: {
       "shard-a": { peers: [{ url: urls[0] }] },
       "shard-b": { peers: [{ url: urls[1] }] },
     },
-  };
-  const states = await Promise.all(urls.map((url, index) => startServer({
-    port: ports[index],
-    node: new CRDTNode({ id: `structure-shard-${index}`, url }),
-    shardMap,
-    auth: AUTH,
-  })));
-  t.after(() => Promise.all(states.map((state) => new Promise((resolve) => state.server.close(resolve)))));
+  }));
+  t.after(() => closeTestServers(states));
+  const urls = states.map((state) => state.url);
 
   const token = await login(urls[0]);
   const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
@@ -212,14 +207,6 @@ async function request(base, headers, method, path, body) {
     status: response.status,
     body: await response.json().catch(() => null),
   };
-}
-
-async function freePort() {
-  const server = createNetServer();
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = server.address().port;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
 }
 
 function idForShard(node, database, collection, shard, prefix) {
