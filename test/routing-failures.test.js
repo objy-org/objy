@@ -1,12 +1,26 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { createServer } from "node:http";
+import { setTimeout as sleep } from "node:timers/promises";
+import { normalizeConfig } from "../src/config.js";
 import { CRDTNode } from "../src/crdt.js";
 import { startServer, shardMapFromHttp, httpPeer } from "../src/server.js";
 import { ShardRequestRouter } from "../src/shard-router.js";
 import { ndjsonReadable } from "../src/ndjson.js";
 
 const SECRET = "routing-failure-test";
+
+test("direct routing and configuration share the 60-second default and preserve overrides", () => {
+  const config = normalizeConfig({ node: { id: "defaults" } });
+  assert.equal(config.cluster.forwardTimeoutMs, 60_000);
+  assert.equal(new ShardRequestRouter({ node: {} }).forwardTimeoutMs, config.cluster.forwardTimeoutMs);
+  for (const forwardTimeoutMs of [undefined, null, 0, -1, Infinity, "invalid"]) {
+    assert.equal(new ShardRequestRouter({ node: {}, forwardTimeoutMs }).forwardTimeoutMs, 60_000);
+  }
+  const configured = normalizeConfig({ node: { id: "custom" }, cluster: { forwardTimeoutMs: 1250 } });
+  assert.equal(new ShardRequestRouter({ node: {}, forwardTimeoutMs: configured.cluster.forwardTimeoutMs }).forwardTimeoutMs, 1250);
+});
 
 async function pair(t) {
   const states = [];
@@ -106,6 +120,121 @@ test("replication timeouts and cancellation cover a body stalled after headers",
 });
 
 for (const mode of ["forwardJson", "forwardNdjson", "forwardRaw"]) {
+  test(`${mode} preserves request data, context headers and response status`, async (t) => {
+    const rows = [{ _id: "one", nested: { value: "line\n\u00e4" } }, { _id: "two", value: false }];
+    const bytes = Buffer.from([0, 1, 127, 128, 255]);
+    const raw = mode === "forwardRaw";
+    const node = {
+      lifecycle: { requestHeader: () => ({ "x-objydb-context": "context-id" }) },
+      migration: { headers: () => ({ "x-objydb-topology": "topology-id" }) },
+    };
+    const router = new ShardRequestRouter({ node, clusterSecret: SECRET });
+    const controller = new AbortController();
+    const req = { headers: { authorization: "Bearer token", prefer: "handling=strict" }, operationSignal: controller.signal };
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      assert.equal(url, "http://peer/objects?q=value");
+      assert.equal(init.method, "PUT");
+      assert.equal(init.headers.authorization, "Bearer token");
+      assert.equal(init.headers["x-objydb-cluster-secret"], SECRET);
+      assert.equal(init.headers["x-objydb-forwarded"], "1");
+      assert.equal(init.headers["x-objydb-target-shard"], "s");
+      assert.equal(init.headers["x-objydb-context"], "context-id");
+      assert.equal(init.headers["x-objydb-topology"], "topology-id");
+      if (mode === "forwardNdjson") {
+        assert.equal(init.headers["content-type"], "application/x-ndjson");
+        assert.match(init.headers.prefer, /return=minimal/);
+        assert.equal(init.duplex, "half");
+        assert.equal(typeof init.body[Symbol.asyncIterator], "function");
+        let body = "";
+        for await (const chunk of init.body) body += chunk;
+        assert.deepEqual(body.trim().split("\n").map(line => JSON.parse(line)), rows);
+      } else {
+        assert.equal(init.headers.prefer, "handling=strict");
+        assert.equal(init.headers["content-type"], raw ? "application/octet-stream" : "application/json");
+        assert.deepEqual(raw ? init.body : JSON.parse(init.body), raw ? bytes : rows);
+      }
+      return new Response(raw ? bytes : JSON.stringify(rows), {
+        status: 207, headers: { "content-type": raw ? "application/octet-stream" : "application/json", "x-response": "kept" },
+      });
+    });
+    const result = await router[mode](req, { url: "http://peer" }, "s", "/objects", {
+      method: "PUT", body: raw ? bytes : rows, items: rows, contentType: "application/octet-stream", query: "q=value",
+    });
+    assert.equal(result.status, 207);
+    assert.equal(result.headers["x-response"], "kept");
+    assert.deepEqual(result.body, raw ? bytes : rows);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  });
+
+  test(`${mode} clears timers and request listeners on success and failures`, async (t) => {
+    const router = new ShardRequestRouter({ node: {}, forwardTimeoutMs: 20 });
+    const signals = [];
+    const failure = new TypeError("network failure");
+    let scenario;
+    t.mock.method(globalThis, "fetch", async (_url, { signal }) => {
+      signals.push(signal);
+      if (scenario === "network") throw failure;
+      return scenario === "empty" ? new Response(null, { status: 204 })
+        : new Response("invalid-json", { headers: { "content-type": "application/json" } });
+    });
+    for (scenario of ["empty", "invalid", "network"]) {
+      const controller = new AbortController();
+      const pending = router[mode]({ headers: {}, operationSignal: controller.signal }, { url: "http://peer" }, "s", "/objects");
+      if (scenario === "empty") {
+        const result = await pending;
+        assert.equal(result.status, 204);
+        assert.deepEqual(result.body, mode === "forwardRaw" ? Buffer.alloc(0) : null);
+      } else await assert.rejects(pending, error => scenario === "network" ? error === failure : error instanceof SyntaxError);
+      assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+    }
+    await sleep(50);
+    assert.ok(signals.every(signal => !signal.aborted));
+  });
+
+  test(`${mode} applies per-call timeouts through a stalled response body`, { timeout: 5000 }, async (t) => {
+    const router = new ShardRequestRouter({ node: {}, forwardTimeoutMs: 60_000 });
+    const controller = new AbortController();
+    let reading = false;
+    t.mock.method(globalThis, "fetch", async (_url, { signal }) => {
+      const read = () => {
+        reading = true;
+        return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      };
+      return { status: 200, headers: new Headers(), text: read, arrayBuffer: read };
+    });
+    const keepAlive = sleep(50);
+    await assert.rejects(router[mode]({ headers: {}, operationSignal: controller.signal }, { url: "http://peer" }, "s", "/objects", { timeoutMs: 25 }), {
+      status: 504, message: "forward timeout after 25ms",
+    });
+    assert.equal(reading, true);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+    await keepAlive;
+  });
+
+  test(`${mode} preserves client cancellation during body reads and before forwarding`, async (t) => {
+    const router = new ShardRequestRouter({ node: {} });
+    const controller = new AbortController();
+    const reason = new Error("client disconnected");
+    let started;
+    const reading = new Promise(resolve => { started = resolve; });
+    t.mock.method(globalThis, "fetch", async (_url, { signal }) => {
+      signal.throwIfAborted();
+      const read = () => {
+        started();
+        return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      };
+      return { status: 200, headers: new Headers(), text: read, arrayBuffer: read };
+    });
+    const pending = router[mode]({ headers: {}, operationSignal: controller.signal }, { url: "http://peer" }, "s", "/objects");
+    const rejected = assert.rejects(pending, error => error === reason);
+    await reading;
+    controller.abort(reason);
+    await rejected;
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+    await assert.rejects(router[mode]({ headers: {}, operationSignal: controller.signal }, { url: "http://peer" }, "s", "/objects"), error => error === reason);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  });
+
   test(`${mode} never retries an ambiguous mutation on a different replica`, async () => {
     const node = new CRDTNode({ id: "entry", url: "http://entry", shardMap: { shards: { s: { peers: [{ url: "http://first" }, { url: "http://second" }] } } } });
     const router = new ShardRequestRouter({ node });

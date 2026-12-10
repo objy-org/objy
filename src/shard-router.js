@@ -11,7 +11,7 @@ import { combineQueryPaths, publicAggregatePath, publicReadPath, QUERY_PATH_HEAD
 export const FORWARDED_HEADER = "x-objydb-forwarded";
 export const TARGET_SHARD_HEADER = "x-objydb-target-shard";
 export const ADMIN_APPLY_HEADER = "x-objydb-admin-apply";
-export const DEFAULT_FORWARD_TIMEOUT_MS = 5_000;
+export const DEFAULT_FORWARD_TIMEOUT_MS = 60_000;
 
 export class ShardRequestRouter {
   constructor({ node, forwardTimeoutMs = DEFAULT_FORWARD_TIMEOUT_MS, clusterSecret = null }) {
@@ -515,17 +515,12 @@ export class ShardRequestRouter {
     Object.assign(headers, this.node.lifecycle?.requestHeader(req));
     Object.assign(headers, this.node.migration?.headers());
     if (adminApply) headers[ADMIN_APPLY_HEADER] = "1";
-    const forwardTimeoutMs = positiveInt(timeoutMs, this.forwardTimeoutMs);
-    const controller = new AbortController();
-    const unlink = linkRequestAbort(req, controller);
-    const timer = setTimeout(() => controller.abort(), forwardTimeoutMs);
-    timer.unref?.();
-    try {
+    return this._withForwardTimeout(req, timeoutMs, async (signal) => {
       const response = await fetch(`${peer.url}${path}${suffix}`, {
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: controller.signal,
+        signal,
       });
       const text = await response.text();
       return {
@@ -533,16 +528,7 @@ export class ShardRequestRouter {
         body: text ? JSON.parse(text) : null,
         headers: Object.fromEntries(response.headers),
       };
-    } catch (err) {
-      req.operationSignal?.throwIfAborted();
-      if (err?.name === "AbortError") {
-        throw httpError(504, `forward timeout after ${forwardTimeoutMs}ms`);
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-      unlink?.();
-    }
+    });
   }
 
   async forwardNdjson(req, peer, shard, path, { method = "POST", items = [], query, timeoutMs } = {}) {
@@ -552,18 +538,13 @@ export class ShardRequestRouter {
     Object.assign(headers, this.node.lifecycle?.requestHeader(req));
     headers["content-type"] = NDJSON_CONTENT_TYPE;
     headers.prefer = preferMinimal(headers.prefer);
-    const forwardTimeoutMs = positiveInt(timeoutMs, this.forwardTimeoutMs);
-    const controller = new AbortController();
-    const unlink = linkRequestAbort(req, controller);
-    const timer = setTimeout(() => controller.abort(), forwardTimeoutMs);
-    timer.unref?.();
-    try {
+    return this._withForwardTimeout(req, timeoutMs, async (signal) => {
       const response = await fetch(`${peer.url}${path}${suffix}`, {
         method,
         headers,
         body: ndjsonReadable(items),
         duplex: "half",
-        signal: controller.signal,
+        signal,
       });
       const text = await response.text();
       return {
@@ -571,16 +552,7 @@ export class ShardRequestRouter {
         body: text ? JSON.parse(text) : null,
         headers: Object.fromEntries(response.headers),
       };
-    } catch (err) {
-      req.operationSignal?.throwIfAborted();
-      if (err?.name === "AbortError") {
-        throw httpError(504, `forward timeout after ${forwardTimeoutMs}ms`);
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-      unlink?.();
-    }
+    });
   }
 
   async forwardRaw(req, peer, shard, path, { method = "GET", body, contentType, query, timeoutMs } = {}) {
@@ -589,17 +561,12 @@ export class ShardRequestRouter {
     Object.assign(headers, this.node.migration?.headers());
     Object.assign(headers, this.node.lifecycle?.requestHeader(req));
     if (contentType) headers["content-type"] = contentType;
-    const forwardTimeoutMs = positiveInt(timeoutMs, this.forwardTimeoutMs);
-    const controller = new AbortController();
-    const unlink = linkRequestAbort(req, controller);
-    const timer = setTimeout(() => controller.abort(), forwardTimeoutMs);
-    timer.unref?.();
-    try {
+    return this._withForwardTimeout(req, timeoutMs, async (signal) => {
       const response = await fetch(`${peer.url}${path}${suffix}`, {
         method,
         headers,
         body,
-        signal: controller.signal,
+        signal,
       });
       const buffer = Buffer.from(await response.arrayBuffer());
       const contentResponseType = response.headers.get("content-type") || "";
@@ -609,6 +576,17 @@ export class ShardRequestRouter {
         body: isJson && buffer.length ? JSON.parse(buffer.toString("utf8")) : buffer,
         headers: Object.fromEntries(response.headers),
       };
+    });
+  }
+
+  async _withForwardTimeout(req, timeoutMs, run) {
+    const forwardTimeoutMs = positiveInt(timeoutMs, this.forwardTimeoutMs);
+    const controller = new AbortController();
+    const unlink = linkRequestAbort(req, controller);
+    const timer = setTimeout(() => controller.abort(), forwardTimeoutMs);
+    timer.unref?.();
+    try {
+      return await run(controller.signal);
     } catch (err) {
       req.operationSignal?.throwIfAborted();
       if (err?.name === "AbortError") {
