@@ -19,6 +19,7 @@ import {
   canRead,
   canUpdate,
   canUpdateBefore,
+  guardPermissionChecks,
   isPermissionBypass,
   mergeReadPermissionQuery,
   permissionError,
@@ -1542,6 +1543,10 @@ async function routedPatchMany({
 }
 
 function preparePatchGroup(req, node, auth, files, database, collection, items) {
+  return guardPermissionChecks(permissionUser(req), () => preparePatchGroupWithinBudget(req, node, auth, files, database, collection, items));
+}
+
+function preparePatchGroupWithinBudget(req, node, auth, files, database, collection, items) {
   // Source checks, patch preparation and result checks share one synchronous commit step.
   const existing = existingWriteState(node, database, collection);
   const compiled = [], missing = [];
@@ -1814,46 +1819,54 @@ function assertReadAllowed(req, object, collection = req.params?.collection) {
 function assertCreateAllowed(req, objects = [], database = null) {
   assertDatabaseWritable(database);
   const user = permissionUser(req);
-  for (const object of objects || []) {
-    if (!canCreate(user, object, req.params?.collection)) throw permissionError("create", object?._id);
-    assertAccountWriteAllowed(req.auth?.claims, database, req.params?.collection, object._id, null, object);
-  }
+  return guardPermissionChecks(user, () => {
+    for (const object of objects || []) {
+      if (!canCreate(user, object, req.params?.collection)) throw permissionError("create", object?._id);
+      assertAccountWriteAllowed(req.auth?.claims, database, req.params?.collection, object._id, null, object);
+    }
+  });
 }
 
 function assertUpsertAllowed(req, node, database, collection, objects = [], { partial = false } = {}) {
   assertDatabaseWritable(database);
   const user = permissionUser(req);
   const existing = existingWriteState(node, database, collection);
-  for (const object of objects || []) {
-    const live = existing.has(object._id);
-    const after = partial && live ? { ...existing.get(object._id), ...object, _id: object._id } : object;
-    const allowed = live ? canUpdate(user, String(object._id), after, collection, existing.matches) : canCreate(user, after, collection);
-    if (!allowed) throw permissionError(live ? "update" : "create", object?._id);
-    assertAccountWriteAllowed(req.auth?.claims, database, collection, object._id,
-      live ? (field) => existing.field(object._id, field) : null, after);
-  }
+  guardPermissionChecks(user, () => {
+    for (const object of objects || []) {
+      const live = existing.has(object._id);
+      const after = partial && live ? { ...existing.get(object._id), ...object, _id: object._id } : object;
+      const allowed = live ? canUpdate(user, String(object._id), after, collection, existing.matches) : canCreate(user, after, collection);
+      if (!allowed) throw permissionError(live ? "update" : "create", object?._id);
+      assertAccountWriteAllowed(req.auth?.claims, database, collection, object._id,
+        live ? (field) => existing.field(object._id, field) : null, after);
+    }
+  });
   return existing;
 }
 
 function assertUpdateResultAllowed(req, database, collection, objects, existing) {
   assertDatabaseWritable(database);
   const user = permissionUser(req);
-  for (const object of objects || []) {
-    if (!can(user, "update", object, collection)) throw permissionError("update", object?._id);
-    assertAccountWriteAllowed(req.auth?.claims, database, collection, object._id,
-      (field) => existing.field(object._id, field), object);
-  }
+  return guardPermissionChecks(user, () => {
+    for (const object of objects || []) {
+      if (!can(user, "update", object, collection)) throw permissionError("update", object?._id);
+      assertAccountWriteAllowed(req.auth?.claims, database, collection, object._id,
+        (field) => existing.field(object._id, field), object);
+    }
+  });
 }
 
 function assertDeleteAllowed(req, objects = [], database = null, existing) {
   assertDatabaseWritable(database);
   const user = permissionUser(req);
-  for (const object of objects || []) {
-    if (!canDelete(user, object, req.params?.collection, existing?.matches)) throw permissionError("delete", typeof object === "string" ? object : object?._id);
-    const id = typeof object === "string" ? object : object._id;
-    assertAccountWriteAllowed(req.auth?.claims, database, req.params?.collection, id,
-      (field) => existing.field(id, field), null);
-  }
+  return guardPermissionChecks(user, () => {
+    for (const object of objects || []) {
+      if (!canDelete(user, object, req.params?.collection, existing?.matches)) throw permissionError("delete", typeof object === "string" ? object : object?._id);
+      const id = typeof object === "string" ? object : object._id;
+      assertAccountWriteAllowed(req.auth?.claims, database, req.params?.collection, id,
+        (field) => existing.field(id, field), null);
+    }
+  });
 }
 
 function assertDatabaseWritable(database) {

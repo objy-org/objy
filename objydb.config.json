@@ -6,7 +6,8 @@
     "syncBatchSize": 1024
   },
   "server": {
-    "port": 8080
+    "port": 8080,
+    "regexTimeoutMs": 15000
   },
   "storage": {
     "engine": "object"

@@ -1516,4 +1516,6 @@ Unexpected request-handler failures are logged to stderr during startup/restore 
 
 Configuration bounds JSON bodies, objects, bulk counts/bytes, file uploads, and persistence pressure. Oversized requests return `413`; restore/pressure responses may include `Retry-After`. Object page limits are listed under [Query](#query).
 
+Regex syntax is unchanged. Regex evaluation exceeding `server.regexTimeoutMs` (default 15000 ms per synchronous local evaluation) returns `422` with `{ "error": "regex execution exceeded 15000ms", "code": "E_REGEX_TIMEOUT" }`. This bounds local regex work, not the complete distributed request or network waits. Permission checks run before local mutations; NDJSON retains already committed chunks as usual. A timeout does not mean "no matches" and must not be retried blindly.
+
 For partial-commit behavior and retries, see [streamed writes](#streamed-bulk-writes).

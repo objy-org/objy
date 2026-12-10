@@ -1,3 +1,5 @@
+import { guardRegexMatch, regexBudgetActive } from "./regex-budget.js";
+
 export const MAX_QUERY_PAGE_SIZE = 250;
 
 const rhsOperators = new Set([
@@ -359,6 +361,7 @@ function contains(actual, expected) {
 
 function regexMatches(actual, regex) {
   if (!(regex instanceof RegExp)) return false;
+  if (!regexBudgetActive()) return guardRegexMatch(() => regexMatches(actual, regex));
   const values = Array.isArray(actual) ? actual : [actual];
   return values.some((value) => {
     regex.lastIndex = 0;
@@ -477,4 +480,39 @@ function isPlainObject(value) {
 export function queryNeedsWholeObject(query) {
   if (!query || typeof query !== "object") return false;
   return Object.entries(query).some(([key, value]) => key === "$where" || queryNeedsWholeObject(value));
+}
+
+export function guardRegexQuery(query, run) {
+  return regexBudgetActive() || !queryUsesRegex(query) ? run() : guardRegexMatch(run);
+}
+
+export function queryUsesRegex(query) {
+  if (!isPlainObject(query)) return false;
+  for (const [path, expected] of Object.entries(query)) {
+    if (queryControls.has(path) || path === "$where") continue;
+    if (["$and", "$or", "$nor"].includes(path)) {
+      if (logicalConstraints(expected).some(queryUsesRegex)) return true;
+    } else if (path === "$not") {
+      if (queryUsesRegex(expected)) return true;
+    } else if (path === "$count") {
+      if (Array.isArray(expected?.$constraints) && (expected.$constraints.some(queryUsesRegex)
+        || constraintUsesRegex(expected.$constraint))) return true;
+    } else if (constraintUsesRegex(expected)) return true;
+  }
+  return false;
+}
+
+function constraintUsesRegex(expected) {
+  if (expected instanceof RegExp) return true;
+  if (Array.isArray(expected)) return expected.some(constraintUsesRegex);
+  if (!isPlainObject(expected)) return false;
+  if (expected.$regex !== undefined) return true;
+  for (const [operator, operand] of Object.entries(expected)) {
+    if (!rhsOperators.has(operator)) return false;
+    if (operator === "$elemMatch" && queryUsesRegex(operand)) return true;
+    if ((operator === "$ne" || operator === "$not") && constraintUsesRegex(operand)) return true;
+    if (["$and", "$all", "$or", "$any", "$nor", "$in", "$nin"].includes(operator)
+      && Array.isArray(operand) && operand.some(constraintUsesRegex)) return true;
+  }
+  return false;
 }

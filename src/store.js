@@ -13,7 +13,7 @@ import { HNSWIndex } from "./hnsw.js";
 import { IdOrder } from "./id-order.js";
 import { compareOrderKeys, selectOrdered } from "./order.js";
 import { normalizeObjectHooksMeta } from "./object-hooks.js";
-import { compareSortValues, equalityIndexKeys, getPathValue, isConstraintOperator, matchesConstraint, matchesQuery, queryNeedsWholeObject, stableKey, stripQueryControls } from "./query.js";
+import { compareSortValues, equalityIndexKeys, getPathValue, guardRegexQuery, isConstraintOperator, matchesConstraint, matchesQuery, queryNeedsWholeObject, stableKey, stripQueryControls } from "./query.js";
 import { containerStoragePath, setValuePath as setPath, unsetValuePath as unsetPath, valuePathParts } from "./value-path.js";
 import { AGGREGATE_PATH, planAggregate, planCount, planRead, READ_PATH } from "./query-planner.js";
 import { compileStructure, materializeStructure, normalizeStructure } from "./structure.js";
@@ -452,6 +452,10 @@ class Collection {
   }
 
   _selectRids(criteria = {}, options = {}) {
+    return guardRegexQuery(criteria, () => this._selectRidsWithinBudget(criteria, options));
+  }
+
+  _selectRidsWithinBudget(criteria, options) {
     const offset = options.offset || 0;
     const limit = options.limit ?? Infinity;
     if (limit <= 0) return [];
@@ -576,6 +580,10 @@ class Collection {
   }
 
   count(query = {}, options = {}) {
+    return guardRegexQuery(query, () => this._countWithinBudget(query, options));
+  }
+
+  _countWithinBudget(query, options) {
     const criteria = stripQueryControls(query);
     const includeId = typeof options.includeId === "function" ? options.includeId : null;
     const includeIds = options.includeIds instanceof Set ? options.includeIds : null;
@@ -621,6 +629,10 @@ class Collection {
   }
 
   aggregate(query = {}, spec = {}, options = {}) {
+    return guardRegexQuery(query, () => this._aggregateWithinBudget(query, spec, options));
+  }
+
+  _aggregateWithinBudget(query, spec, options) {
     const criteria = stripQueryControls(query);
     if (isObjectDbAggregateSpec(spec)) {
       const indexed = this._executeAggregatePlan(this._planAggregate(criteria, spec, options), criteria, spec, options);
@@ -1096,12 +1108,12 @@ class Collection {
   }
 
   readPath(criteria = {}, options = {}) {
-    return this._planRead(stripQueryControls(criteria), options).path;
+    return guardRegexQuery(criteria, () => this._planRead(stripQueryControls(criteria), options).path);
   }
 
   aggregatePath(criteria = {}, spec = {}, options = {}) {
     if (!isObjectDbAggregateSpec(spec)) return AGGREGATE_PATH.SCAN;
-    return this._planAggregate(stripQueryControls(criteria), spec, options).path;
+    return guardRegexQuery(criteria, () => this._planAggregate(stripQueryControls(criteria), spec, options).path);
   }
 
   _plannerAdapter() {

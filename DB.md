@@ -121,7 +121,7 @@ Durable S3 example, not defaults. Create the bucket first; use a distinct prefix
     "retainOps": 256,
     "syncBatchSize": 50000
   },
-  "server": { "port": 8080, "cors": false },
+  "server": { "port": 8080, "cors": false, "regexTimeoutMs": 15000 },
   "storage": { "engine": "object" },
   "files": { "mode": "s3", "prefix": "objydb/files" },
   "memoryGuard": {
@@ -173,7 +173,7 @@ Durable S3 example, not defaults. Create the bucket first; use a distinct prefix
 | Section | What it controls |
 | --- | --- |
 | `node` | Unique `id`, reachable `url`, recent-log bound `retainOps` (default 256), and pull limit `syncBatchSize` (default 1024). |
-| `server` | HTTP `port` (default 8080), `cors`, JSON request limits, and optional `trustedProxies` IP addresses for login client-IP detection. |
+| `server` | HTTP `port` (default 8080), `cors`, JSON request limits, `regexTimeoutMs` (default 15000), and optional `trustedProxies` IP addresses for login client-IP detection. |
 | `storage` | Object engine and automatic, bounded value dictionaries. `object` is the default and only built-in engine. |
 | `files` | Private blobs; `off` by default. `s3` inherits `persistence.s3`, with optional `files.s3` overrides. |
 | `memoryGuard` | RSS-based write admission; disabled by default. Uses per-process `limitMb` or detected container/host memory. |
@@ -196,6 +196,12 @@ Generated secrets live in shared S3 when available, locally otherwise. Preserve 
 Write admission pauses batches before mutation when journal/WAL backlogs grow, including routed writes and replication. Waits use flush notifications, not polling. `imports.maxPendingPersistenceBytes` defaults to 256 MiB of queued/in-flight bytes: a pressure threshold, not a hard memory cap. Admitted batches may exceed it; waiting capacity is bounded.
 
 `imports.persistenceWaitMs` allows 60000 ms per pressured batch (`0` rejects immediately), without resetting on progress. Failure, cancellation, full waiting capacity, or deadline ends the wait; pressure errors use `503` and `Retry-After`. Client/forwarding timeouts can expire sooner. Allow time for long imports; acknowledgement still follows `persistence.ack`.
+
+### Regex Execution
+
+Regex syntax is unchanged. `server.regexTimeoutMs` bounds each synchronous local evaluation (default 15000 ms); timeout returns `422` / `E_REGEX_TIMEOUT`, not partial query results. Large legitimate regex queries can exceed this limit too.
+
+One shared VM context runs existing read-only code against existing data, without copied object batches. Queries without regex skip the VM. Execution still blocks the main thread until completion or timeout: this is not worker isolation or a whole-request deadline. Network waits, concurrency and memory limits are separate concerns.
 
 ## Object Model
 

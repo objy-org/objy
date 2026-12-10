@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import { matchesQuery } from "./query.js";
+import { matchesQuery, queryUsesRegex } from "./query.js";
+import { guardRegexMatch, regexBudgetActive } from "./regex-budget.js";
 
 const OP_CODES = {
   create: "c",
@@ -105,6 +106,11 @@ export function mergeReadPermissionQuery(criteria = {}, user = null, collection 
 
 export function canCreate(user, object, collection = null) {
   return can(user, "create", object, collection);
+}
+
+export function guardPermissionChecks(user, run) {
+  return regexBudgetActive() || !user || isPermissionBypass(user) || !Array.isArray(user.permissions)
+    || !user.permissions.some(rule => queryUsesRegex(rule?.query)) ? run() : guardRegexMatch(run);
 }
 
 export function canRead(user, object, collection = null, matches = matchesQuery) {

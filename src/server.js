@@ -19,6 +19,7 @@ import { randomSecret } from "./system-secrets.js";
 import { nodeCompression, readHeapUsageRatio } from "./node-runtime.js";
 import { LiveResharding } from "./live-resharding.js";
 import { normalizeWriteMode } from "./primary-state.js";
+import { normalizeRegexTimeoutMs, withRegexBudget } from "./regex-budget.js";
 
 export { createObjectHookRegistry, httpPeer, shardMapFromHttp };
 
@@ -83,6 +84,7 @@ export async function startServer({
   replicationHints,
   writeMode,
   maxJsonBytes,
+  regexTimeoutMs,
   imports,
   objectHooks,
   environment = process.env,
@@ -93,6 +95,7 @@ export async function startServer({
   trustedProxies = [],
 } = {}) {
   const handleCors = createCorsHandler(cors);
+  const regexBudget = normalizeRegexTimeoutMs(regexTimeoutMs);
   const n = node || new CRDTNode({ storage: { compression: nodeCompression, readHeapUsageRatio } });
   if (writeMode !== undefined) n.writeMode = normalizeWriteMode(writeMode);
   if (persistence && imports) persistence.imports = normalizeImportConfig(imports);
@@ -145,11 +148,11 @@ export async function startServer({
   ];
   for (const iface of activeInterfaces) await registerInterface(iface, router, context);
 
-  const server = createServer(guardRequest(async (req, res) => {
+  const server = createServer(guardRequest((req, res) => withRegexBudget(regexBudget, async () => {
     if (handleCors(req, res)) return;
     if (await migration.request(req, () => router.handle(req, res))) return;
     json(res, 404, { error: "not found" });
-  }));
+  })));
   server.once("close", () => hookRunner.dispose());
 
   await new Promise((resolve) => server.listen(port, resolve));

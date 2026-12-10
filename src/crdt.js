@@ -3,7 +3,7 @@ import { Store } from "./store.js";
 import { makeClock, nextTs, touch } from "./clock.js";
 import { DEFAULT_SHARD, GLOBAL_COLLECTION, GLOBAL_DATABASE, ShardMap } from "./shard-map.js";
 import { aggregateRows } from "./aggregate.js";
-import { matchesQuery } from "./query.js";
+import { guardRegexQuery, matchesQuery } from "./query.js";
 import {
   baseCriteriaForReferenceQuery,
   expandReferencesSync,
@@ -288,7 +288,7 @@ export class CRDTNode {
 
   find(db, coll, query = {}, options = {}) {
     options = this.migration?.readOptions(db, coll, options) || options;
-    if (this._needsReferenceRead(query, options)) return this._findWithReferences(db, coll, query, options);
+    if (this._needsReferenceRead(query, options)) return guardRegexQuery(query, () => this._findWithReferences(db, coll, query, options));
     return this.db.getCollection(db, coll)?.find(query, options) || [];
   }
 
@@ -308,7 +308,7 @@ export class CRDTNode {
 
   count(db, coll, query = {}, options = {}) {
     options = this.migration?.readOptions(db, coll, options) || options;
-    if (referenceDepthForQuery(query) > 0) return this._countWithReferences(db, coll, query, options);
+    if (referenceDepthForQuery(query) > 0) return guardRegexQuery(query, () => this._countWithReferences(db, coll, query, options));
     return this.db.getCollection(db, coll)?.count(query, options) || 0;
   }
 
@@ -319,7 +319,7 @@ export class CRDTNode {
   aggregate(db, coll, query = {}, spec = {}, options = {}) {
     options = this.migration?.readOptions(db, coll, options) || options;
     if (referenceDepthForQuery(query) > 0 || referenceDepthForAggregateSpec(spec) > 0) {
-      return this._aggregateWithReferences(db, coll, query, spec, options);
+      return guardRegexQuery(query, () => this._aggregateWithReferences(db, coll, query, spec, options));
     }
     return this.db.getCollection(db, coll)?.aggregate(query, spec, options) || [];
   }

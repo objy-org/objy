@@ -129,6 +129,7 @@ await loadPlugins(config.plugins, { configPath: config.configPath, node, objectH
 const state = await startServer({
   port: restoreServer.port,
   maxJsonBytes: config.server.maxJsonBytes,
+  regexTimeoutMs: config.server.regexTimeoutMs,
   cors: config.server.cors,
   trustedProxies: config.server.trustedProxies,
   node,
