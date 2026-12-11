@@ -183,6 +183,23 @@ test('dark theme keeps text, controls and selection readable at desktop and mobi
     };
     await expectCollectionIndent();
 
+    const expectMetaButton = async () => {
+      const meta = page.locator('.objects-header [data-manage-collection]');
+      await expect(meta).toHaveText('Meta');
+      await expect(meta.locator('svg')).toBeVisible();
+      await expect(meta.locator('svg')).toHaveCSS('width', '12px');
+      const bounds = await meta.boundingBox();
+      const title = await page.locator('.objects-header h2').boundingBox();
+      expect(title.width).toBeGreaterThanOrEqual(12);
+      const count = await page.locator('.objects-header .count').boundingBox();
+      expect(title.x + title.width).toBeLessThanOrEqual(bounds.x);
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(count.x);
+      expect(await meta.evaluate(element => parseFloat(getComputedStyle(element).borderRadius)))
+        .toBeGreaterThanOrEqual(bounds.height / 2);
+      expect(await meta.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    };
+    await expectMetaButton();
+
     const contrasts = await page.evaluate(() => {
       const root = document.querySelector('objy-data-explorer').shadowRoot;
       const luminance = (color) => color.match(/[\d.]+/g).slice(0, 3).map(Number)
@@ -211,6 +228,7 @@ test('dark theme keeps text, controls and selection readable at desktop and mobi
         selectedCount: text('.node[aria-selected="true"] .count'),
         preview: text('.object-row[aria-selected="false"] .object-preview'),
         editor: text('.json'),
+        metaLabel: text('.meta-button'),
         placeholder: contrast(getComputedStyle(input, '::placeholder').color, background(input)),
         inputBorder: contrast(inputStyle.borderTopColor, background(input.parentElement)),
         runIcon: contrast(getComputedStyle(run).color, background(run)),
@@ -235,6 +253,7 @@ test('dark theme keeps text, controls and selection readable at desktop and mobi
       await page.setViewportSize(viewport);
       await expect(page.getByRole('textbox', { name: 'JSON for asset-000', exact: true })).toBeVisible();
       await expectCollectionIndent();
+      await expectMetaButton();
       await page.getByRole('button', { name: 'Query builder', exact: true }).click();
       await expect(page.getByRole('combobox', { name: 'Filter field', exact: true })).toBeVisible();
       await page.getByRole('combobox', { name: 'Aggregation', exact: true }).selectOption('$sum');

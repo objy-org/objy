@@ -41,9 +41,13 @@ const styles = `
   button { font:inherit; color:inherit; cursor:pointer; border:0; background:none; }
   button:disabled { cursor:default; opacity:.55; }
   .icon-button:disabled:hover { background:none; }
-  .objects-pane h2 { flex:1; }
+  .collection-title { display:flex; flex:1; align-items:center; gap:8px; min-width:0; }
+  .meta-button { display:inline-flex; align-items:center; justify-content:center; gap:4px; flex-shrink:0; height:24px; padding:0 8px; border-radius:999px; background:var(--surface-hover,#353a3c); color:var(--secondary,#bdc7c0); font-size:11px; font-weight:600; line-height:1; }
+  .meta-button svg { width:12px; height:12px; }
+  .meta-button:not(:disabled):hover { background:var(--wash,#33483c); color:var(--ink,#d7dfd9); }
   .objects-header,.objects-footer { flex-shrink:0; }
   .objects-pane .count,.objects-pane .icon-button { margin-left:0; }
+  .objects-pane .count { padding-left:0; }
   ::selection { background:var(--selection,#394e40); color:var(--ink,#d7dfd9); }
   button:focus-visible { outline:2px solid var(--accent,#a1beac); outline-offset:-2px; }
   svg { width:15px; height:15px; flex-shrink:0; }
@@ -118,6 +122,7 @@ const styles = `
   .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
   @container(max-width:620px) { .panes { grid-template-columns:minmax(0,1fr) minmax(0,1fr); grid-template-rows:auto 190px 280px; height:auto; }.workspace,.results-panes { display:contents; }.query-panel { grid-column:1/-1; grid-row:1; }.tree-pane { grid-column:1; grid-row:2; }.collection .count { display:none; }.objects-pane { grid-column:2; grid-row:2; border-right:0; }.viewer { grid-column:1/-1; grid-row:3; border-top:1px solid var(--line,#3d4446); } }
   @container(max-width:620px) { :host([fill]) .panes { grid-template-rows:auto minmax(0,2fr) minmax(0,3fr); } }
+  @container(max-width:620px) { .objects-header .pane-head { gap:6px; padding:0 8px; } }
   @media(prefers-reduced-motion:reduce) { * { transition:none!important; } }
 `;
 
@@ -680,7 +685,7 @@ class DataExplorer extends HTMLElement {
     if (input.value !== (queryState?.text || "")) input.value = queryState?.text || "";
     input.placeholder = collection ? "JSON query…  {}" : "Select a collection to query";
     const objects = collection?.objects || [], resultCount = collection?.resultCount;
-    this._setHTML(".objects-header", `<header class="pane-head"><h2 title="${escape(collection?.name || "")}">${escape(collection?.name || "Objects")}</h2>${collection ? `<span class="count" aria-label="${objects.length} loaded${resultCount == null ? "" : ` of ${resultCount}`} results">${resultCount ?? "–"}</span>` : ""}<button type="button" class="icon-button" data-manage-collection aria-label="Collection metadata" title="Collection metadata" ${collection ? "" : "disabled"}>${svg("settings")}</button><button type="button" class="icon-button" data-add-objects aria-label="Add objects" title="${collection ? "Add objects" : "Select a collection to add objects"}" ${collection ? "" : "disabled"}>${svg("plus")}</button></header>`);
+    this._setHTML(".objects-header", `<header class="pane-head"><div class="collection-title"><h2 title="${escape(collection?.name || "")}">${escape(collection?.name || "Objects")}</h2><button type="button" class="meta-button" data-manage-collection aria-label="Collection metadata" title="Collection metadata" ${collection ? "" : "disabled"}>${svg("wrench")}Meta</button></div>${collection ? `<span class="count" aria-label="${objects.length} loaded${resultCount == null ? "" : ` of ${resultCount}`} results">${resultCount ?? "–"}</span>` : ""}<button type="button" class="icon-button" data-add-objects aria-label="Add objects" title="${collection ? "Add objects" : "Select a collection to add objects"}" ${collection ? "" : "disabled"}>${svg("plus")}</button></header>`);
     this._setHTML(".objects-footer", collection?.error
       ? `<div class="load-state" role="alert">${escape(collection.error)}<button type="button" data-load-objects>Retry</button></div>`
       : collection?.loading ? '<div class="load-state" role="status">Loading…</div>'

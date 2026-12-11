@@ -299,6 +299,10 @@ document.querySelector("#run").addEventListener("click", async (event) => {
       );
     });
     await test("Collection metadata is editable through the modal", async () => {
+      const meta = find("[data-manage-collection]");
+      assert(meta.textContent.trim() === "Meta", "Metadata button label missing");
+      assert(meta.querySelector('svg[aria-hidden="true"] path'), "Metadata wrench icon missing");
+      assert(meta.previousElementSibling?.tagName === "H2", "Metadata button is not beside the collection name");
       click("[data-manage-collection]");
       await until(() => find('[aria-label="Collection metadata JSON"]', doc()));
       const value = JSON.parse(find("[name=json]", doc()).value);
