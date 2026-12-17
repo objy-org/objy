@@ -2,6 +2,41 @@ import { test, expect } from '@playwright/test';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+async function expectCollectionHeader(page) {
+  const header = page.locator('.objects-header .pane-head');
+  const meta = header.locator('[data-manage-collection]');
+  await expect(meta).toHaveText('Meta');
+  await expect(meta.locator('svg')).toBeVisible();
+  await expect(meta.locator('svg')).toHaveCSS('width', '12px');
+  const bounds = await header.boundingBox();
+  const items = [];
+  for (const selector of ['h2', '[data-manage-collection]', '.count', '[data-add-objects]']) {
+    const box = await header.locator(selector).boundingBox();
+    expect(box.x).toBeGreaterThanOrEqual(bounds.x);
+    expect(box.y).toBeGreaterThanOrEqual(bounds.y);
+    expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+    expect(box.y + box.height).toBeLessThanOrEqual(bounds.y + bounds.height);
+    for (const previous of items) {
+      expect(box.x >= previous.x + previous.width || previous.x >= box.x + box.width
+        || box.y >= previous.y + previous.height || previous.y >= box.y + box.height,
+      `${selector} must not overlap another header item`).toBe(true);
+    }
+    items.push(box);
+  }
+  expect(items[0].width).toBeGreaterThanOrEqual(12);
+  const titleSize = await header.locator('h2').evaluate(element => {
+    const style = getComputedStyle(element), context = document.createElement('canvas').getContext('2d');
+    context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    return { available: element.getBoundingClientRect().width, required: Math.min(48, context.measureText(element.textContent).width) };
+  });
+  expect(titleSize.available + 0.5, 'collection title must retain readable space')
+    .toBeGreaterThanOrEqual(titleSize.required);
+  expect(await meta.evaluate(element => parseFloat(getComputedStyle(element).borderRadius)))
+    .toBeGreaterThanOrEqual(items[1].height / 2);
+  expect(await meta.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  expect(await header.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+}
+
 test('HTTP login persists and renews across tabs without IndexedDB or Web Locks', async ({ page, context }) => {
   const { testServer } = await import('../ui/tests/helpers/server.mjs');
   const backend = await testServer({ auth: { enabled: true, accessTokenTtlSeconds: 1 },
@@ -183,22 +218,7 @@ test('dark theme keeps text, controls and selection readable at desktop and mobi
     };
     await expectCollectionIndent();
 
-    const expectMetaButton = async () => {
-      const meta = page.locator('.objects-header [data-manage-collection]');
-      await expect(meta).toHaveText('Meta');
-      await expect(meta.locator('svg')).toBeVisible();
-      await expect(meta.locator('svg')).toHaveCSS('width', '12px');
-      const bounds = await meta.boundingBox();
-      const title = await page.locator('.objects-header h2').boundingBox();
-      expect(title.width).toBeGreaterThanOrEqual(12);
-      const count = await page.locator('.objects-header .count').boundingBox();
-      expect(title.x + title.width).toBeLessThanOrEqual(bounds.x);
-      expect(bounds.x + bounds.width).toBeLessThanOrEqual(count.x);
-      expect(await meta.evaluate(element => parseFloat(getComputedStyle(element).borderRadius)))
-        .toBeGreaterThanOrEqual(bounds.height / 2);
-      expect(await meta.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-    };
-    await expectMetaButton();
+    await expectCollectionHeader(page);
 
     const contrasts = await page.evaluate(() => {
       const root = document.querySelector('objy-data-explorer').shadowRoot;
@@ -253,7 +273,7 @@ test('dark theme keeps text, controls and selection readable at desktop and mobi
       await page.setViewportSize(viewport);
       await expect(page.getByRole('textbox', { name: 'JSON for asset-000', exact: true })).toBeVisible();
       await expectCollectionIndent();
-      await expectMetaButton();
+      await expectCollectionHeader(page);
       await page.getByRole('button', { name: 'Query builder', exact: true }).click();
       await expect(page.getByRole('combobox', { name: 'Filter field', exact: true })).toBeVisible();
       await page.getByRole('combobox', { name: 'Aggregation', exact: true }).selectOption('$sum');
@@ -293,5 +313,49 @@ test('dark theme keeps text, controls and selection readable at desktop and mobi
     await expect(page.getByRole('textbox', { name: 'JSON for asset-249', exact: true })).toBeVisible();
     expect(await page.locator('.object-row').count()).toBeLessThan(200);
     await expect(page.locator('.object-row').first()).toHaveCSS('height', '52px');
+  } finally { await backend.close(); }
+});
+
+test('collection headers retain readable titles and actions across panel widths, fonts and large counts', async ({ page }, testInfo) => {
+  const { testServer } = await import('../ui/tests/helpers/server.mjs');
+  const backend = await testServer();
+  try {
+    await page.setContent('<style>body{margin:0;font:14px system-ui}</style><objy-data-explorer></objy-data-explorer>');
+    await page.addScriptTag({ url: `${backend.url}/components/data-explorer.js` });
+    await page.evaluate(() => {
+      const explorer = document.querySelector('objy-data-explorer');
+      for (const name of ['manage-collection', 'create-objects'])
+        explorer.addEventListener(name, event => { window.lastHeaderAction = { name, ...event.detail }; });
+    });
+    await page.setViewportSize({ width: 320, height: 900 });
+    const emptyHeader = await page.locator('.objects-header').boundingBox();
+    const emptyAction = page.getByRole('button', { name: 'Add objects', exact: true });
+    await expect(emptyAction).toBeDisabled();
+    expect((await emptyAction.boundingBox()).x).toBeGreaterThan(emptyHeader.x + emptyHeader.width / 2);
+    const cases = [{ name: 'assets', count: 0 }, { name: 'assets', count: 250 },
+      { name: 'customer_inventory_assets_with_a_very_long_collection_name', count: Number.MAX_SAFE_INTEGER }];
+    for (const width of [280, 320, 390, 620, 621, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const font of ['', 'monospace']) {
+        for (const sample of cases) {
+          await page.locator('objy-data-explorer').evaluate((explorer, { sample, font }) => {
+            explorer.style.fontFamily = font;
+            explorer.databases = [{ id: 'inventory', collections: [{ id: 'assets', name: sample.name, count: sample.count }] }];
+            explorer.selectCollection('inventory', 'assets');
+          }, { sample, font });
+          await expectCollectionHeader(page);
+          await expect(page.locator('.objects-header .count')).toHaveText(String(sample.count));
+          expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        }
+      }
+      if (width === 320) await page.screenshot({ path: testInfo.outputPath('collection-header-320.png'), fullPage: true });
+    }
+    for (const width of [320, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const [label, name] of [['Collection metadata', 'manage-collection'], ['Add objects', 'create-objects']]) {
+        await page.getByRole('button', { name: label, exact: true }).click();
+        expect(await page.evaluate(() => window.lastHeaderAction)).toEqual({ name, databaseId: 'inventory', collectionId: 'assets' });
+      }
+    }
   } finally { await backend.close(); }
 });
