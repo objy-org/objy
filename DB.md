@@ -422,9 +422,37 @@ Structure supplies read defaults without storing them per object. Conditions ins
 
 **Virtual fields are not queryable:** filters, sorts, paging membership, aggregation, indexes, and columns use physical fields. Defaults never enter WAL, replication, journals, or snapshots. Structure changes affect the next read without rewriting data or rebuilding indexes.
 
+### Object Templates
+
+For defaults managed as data, store ordinary template objects in a collection, then select them through target collection meta:
+
+```js
+await app.createCollection("templates");
+await app.collection("templates").insert({
+  _id: "asset-base", kind: "asset", currency: "EUR", settings: { managed: true }
+});
+await assets.setMeta({
+  templates: [{
+    when: { type: "asset" }, // Omit to apply to every object.
+    merge: {
+      collection: "templates",
+      query: { kind: "asset", $sort: { _id: "asc" } }
+    }
+  }]
+});
+```
+
+`when` selects target objects; omitted or `{}` applies to all. `merge.collection` names any source collection in the same database. `merge.query` is a required normal object query, not a second query language; `{}` selects all templates. Templates have normal CRUD, permissions and persistence. Rules follow array order, source objects follow query order, and later defaults win. Inline `structure` takes precedence over templates; physical values always win, including `null`. `_id` and protected auth/file/vector fields are never inherited.
+
+Defaults are read views only, including full CRUD responses and references. No copies live beside target objects, and no new warmup job or index rebuild is needed. Sources are resolved once per distinct query per request, only for matching rules, without applying source defaults or hooks. There is no persistent cache. Filtering, sorting, paging, aggregates and indexes still see physical data only.
+
+Remote sources cost query latency. Primary mode reads them from their writers; multiwriter mode uses existing replica consistency, not snapshot isolation. Normal source read permissions apply. Missing sources fail explicitly, and existing bulk object/byte budgets bound source data and added defaults. Full create/update responses preflight dependencies, without adding transactions or rollback guarantees. Local PATCH preflight uses read-only previews instead of another query or full copy; remote target lookups contact only the shards owning the patched IDs. Minimal bulk/NDJSON writes do not fetch templates. Prefer compact sources and indexed selectors. See [template requests and errors](API.md#object-templates).
+
 ### When Meta Changes
 
 Index builds, column migration, and compression use bounded cooperative jobs in the main process, not isolated workers. A meta response accepts settings, not completed work. Reads/writes remain correct through potentially slower fallbacks; the config view reports readiness.
+
+After restore, field indexes and columns warm one collection at a time, advancing immediately after its builds finish. Collections without work are skipped. At 90% of the V8 heap limit, new warmup builds wait and retry after 30 seconds; ordinary builds retain their cooperative work budgets.
 
 ## Live References
 

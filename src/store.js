@@ -16,7 +16,7 @@ import { normalizeObjectHooksMeta } from "./object-hooks.js";
 import { compareSortValues, equalityIndexKeys, getPathValue, guardRegexQuery, isConstraintOperator, matchesConstraint, matchesQuery, queryNeedsWholeObject, stableKey, stripQueryControls } from "./query.js";
 import { containerStoragePath, setValuePath as setPath, unsetValuePath as unsetPath, valuePathParts } from "./value-path.js";
 import { AGGREGATE_PATH, planAggregate, planCount, planRead, READ_PATH } from "./query-planner.js";
-import { compileStructure, materializeStructure, normalizeStructure } from "./structure.js";
+import { compileStructure, compileTemplateDefinitions, materializeStructure, normalizeStructure, normalizeTemplates } from "./structure.js";
 import { cloneVector, isValidVector, normalizeVectorConfig, rankBySimilarity, VectorIndexWarmingError } from "./vector.js";
 
 const INDEX_DEFER_MIN_ROWS = 5000;
@@ -56,6 +56,7 @@ class Collection {
     this.compressionTotals = emptyCompressionTotals();
     this.collectionMeta = normalizeCollectionMeta();
     this.structurePlan = null;
+    this.templateRules = [];
     this.liveCount = 0;
   }
 
@@ -403,6 +404,7 @@ class Collection {
     this.liveCount = 0;
     this.collectionMeta = normalizeCollectionMeta();
     this.structurePlan = null;
+    this.templateRules = [];
     this.store.clear?.();
   }
 
@@ -676,6 +678,7 @@ class Collection {
     this._retireColumns(next.columns);
     this.collectionMeta = next;
     this.structurePlan = compileStructure(next.structure);
+    this.templateRules = compileTemplateDefinitions(next.templates);
     if (options.deferIndexes) this._deferMetaIndexes();
     else {
       this._applyMetaIndexes();
@@ -2800,11 +2803,13 @@ function normalizeCollectionMeta(meta = {}) {
   delete next.tiering;
   delete next.hooks;
   delete next.structure;
+  delete next.templates;
   const indexes = normalizeIndexList(meta.indexes, "indexes");
   const columns = normalizeIndexList(meta.columns, "columns");
   const tiering = normalizeTieringMeta(meta.tiering);
   const hooks = normalizeObjectHooksMeta(meta.hooks);
   const structure = normalizeStructure(meta.structure);
+  const templates = normalizeTemplates(meta.templates);
   const out = {
     ...next,
     indexes,
@@ -2813,6 +2818,7 @@ function normalizeCollectionMeta(meta = {}) {
   if (tiering) out.tiering = tiering;
   if (hooks) out.hooks = hooks;
   if (structure.length) out.structure = structure;
+  if (templates.length) out.templates = templates;
   return out;
 }
 
@@ -3031,11 +3037,13 @@ export class Store {
     this.derivedStateScheduler = options.derivedStateScheduler || new DerivedStateScheduler(options.derivedState);
     this.collectionOptions = { ...options, derivedStateScheduler: this.derivedStateScheduler };
     this.dbs = new Map();
+    this.templateCollections = new Set();
     this.databaseTombstones = new Set();
     this.collectionTombstones = new Set();
     this.bulkLoadDepth = 0;
     this.bulkLoadDirty = new Set();
     this.indexWarmupPending = new Set();
+    this.indexWarmupBuild = null;
     this.indexWarmupRetryTimer = null;
     this.readHeapUsageRatio = options.readHeapUsageRatio;
   }
@@ -3048,6 +3056,7 @@ export class Store {
     }
     this.derivedStateScheduler.close();
     this.dbs.clear();
+    this.templateCollections.clear();
   }
 
   db(name) {
@@ -3124,6 +3133,7 @@ export class Store {
     this.collectionTombstones.delete(storeCollectionKey(dbName, collName));
     const collection = this.collection(dbName, collName);
     const next = collection.setMeta(meta, { deferIndexes: this.bulkLoadDepth > 0 });
+    this._trackTemplates(collection);
     if (this.bulkLoadDepth > 0) this.bulkLoadDirty.add(collection);
     return next;
   }
@@ -3140,6 +3150,7 @@ export class Store {
 
   _disposeCollection(collection) {
     if (!collection) return;
+    this.templateCollections.delete(collection);
     this.bulkLoadDirty.delete(collection);
     this.indexWarmupPending.delete(collection);
     collection.dispose?.();
@@ -3161,8 +3172,14 @@ export class Store {
     this.collectionTombstones.delete(storeCollectionKey(dbName, collName));
     const collection = this.collection(dbName, collName);
     const next = collection.setMeta(meta, { deferIndexes: this.bulkLoadDepth > 0 });
+    this._trackTemplates(collection);
     if (this.bulkLoadDepth > 0) this.bulkLoadDirty.add(collection);
     return next;
+  }
+
+  _trackTemplates(collection) {
+    if (collection.templateRules.length) this.templateCollections.add(collection);
+    else this.templateCollections.delete(collection);
   }
 
   awaitFieldIndexes(dbName, collName) {
@@ -3243,17 +3260,32 @@ export class Store {
   }
 
   startIndexWarmup() {
-    if (!this.indexWarmupPending.size) return 0;
-    if (heapUsageRatio(this.readHeapUsageRatio) >= INDEX_WARMUP_MAX_HEAP_RATIO) {
-      this._scheduleIndexWarmupRetry();
-      return 0;
+    if (this.indexWarmupBuild || this.bulkLoadDepth || this.derivedStateScheduler.closed) return 0;
+    for (const collection of this.indexWarmupPending) {
+      if (collection.disposed || !collection.indexBuildPending) {
+        this.indexWarmupPending.delete(collection);
+        continue;
+      }
+      const needsBuild = collection.liveCount > 0 && (collection.collectionMeta.indexes.length || collection.collectionMeta.columns.length);
+      if (needsBuild && heapUsageRatio(this.readHeapUsageRatio) >= INDEX_WARMUP_MAX_HEAP_RATIO) {
+        this._scheduleIndexWarmupRetry();
+        return 0;
+      }
+      this.indexWarmupPending.delete(collection);
+      if (this.indexWarmupRetryTimer) clearTimeout(this.indexWarmupRetryTimer);
+      this.indexWarmupRetryTimer = null;
+      collection.scheduleIndexBuildsFromMeta();
+      if (!collection.fieldBuilds.size && !collection.columnBuilds.size) continue;
+      const build = Promise.all([collection.awaitFieldIndexes(), collection.awaitColumns()]);
+      this.indexWarmupBuild = build;
+      const advance = () => {
+        this.indexWarmupBuild = null;
+        this.startIndexWarmup();
+      };
+      build.then(advance, advance);
+      return 1;
     }
-
-    const collection = this.indexWarmupPending.values().next().value;
-    this.indexWarmupPending.delete(collection);
-    collection.scheduleIndexBuildsFromMeta();
-    if (this.indexWarmupPending.size) this._scheduleIndexWarmupRetry();
-    return 1;
+    return 0;
   }
 
   _scheduleIndexWarmupRetry() {

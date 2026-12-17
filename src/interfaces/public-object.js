@@ -46,24 +46,28 @@ import {
   referenceDepthForAggregateSpec,
   referenceDepthForQuery,
   referenceReadPlan,
+  referenceTargets,
   sortReferencePairs,
   stripReferenceObjects,
 } from "../references.js";
 import { objectPath, ok, ADMIN_APPLY_HEADER } from "../shard-router.js";
 import { isPrimary, primaryFor } from "../primary-state.js";
 import { isValidVector } from "../vector.js";
+import { TemplateResolver } from "../template-resolver.js";
+import { previewStructure } from "../structure.js";
 
 const READ_ONLY_DATABASES = new Set([GLOBAL_DATABASE]);
 const NDJSON_MINIMAL_REQUIRED = "NDJSON write streams require Prefer: return=minimal";
+const TEMPLATE_RESOLVER = Symbol("template resolver");
 
 export function createPublicObjectInterface() {
   return {
     name: "public-object",
     register(router, { node, lifecycle, auth, routing, durability, memoryGuard, restoreStatus, replicationScheduler, files, imports, objectHooks }) {
-      const secure = secureRoute(auth, lifecycle, routing, node);
+      const importLimits = normalizeImportConfig(imports);
+      const secure = secureRoute(auth, lifecycle, routing, node, importLimits);
       const admin = administrationRoute(secure, lifecycle, routing, node, auth, memoryGuard);
       const globalAdmin = (databaseOf, handler) => admin(databaseOf, handler, true);
-      const importLimits = normalizeImportConfig(imports);
 
       router.get("/api/databases", secure((req, res) => {
         const databases = node.listDatabases().sort();
@@ -388,6 +392,7 @@ export function createPublicObjectInterface() {
           if (result.status !== 200) return json(res, result.status, result.body);
           await writeBlobResponse(res, result.blob, result.mimeType);
         } catch (err) {
+          if (res.headersSent || res.destroyed) throw err;
           json(res, err.status || 400, err.body || errorBody(err), err.headers || {});
         }
       }));
@@ -728,7 +733,19 @@ function runObjectOperation({
   input,
   batch = null,
 }, execute) {
-  const run = () => !objectHooks || routing.isForwarded(req) ? execute(input, null) : objectHooks.run({
+  const forwarded = routing.isForwarded(req);
+  let perform = execute;
+  if (!forwarded && ["create", "update"].includes(operation) && !variant.startsWith("stream")
+      && !(variant.startsWith("bulk") && prefersMinimalReturn(req))) {
+    perform = (value, context) => {
+      if (node.db.templateCollections.size && (refDepthParam(req) > 0
+          || node.db.getCollection(req.params.database, req.params.collection)?.templateRules.length)) {
+        return prepareTemplateWrite(req, node, routing, value).then(() => execute(value, context));
+      }
+      return execute(value, context);
+    };
+  }
+  const run = () => !objectHooks || forwarded ? perform(input, null) : objectHooks.run({
     operation,
     variant,
     database: req.params.database,
@@ -737,7 +754,7 @@ function runObjectOperation({
     principal: req.auth?.user || null,
     batch,
     lookup: createHookLookup(req, node, routing, auth),
-  }, execute);
+  }, perform);
   return node.migration ? node.migration.batch(run) : run();
 }
 
@@ -759,8 +776,8 @@ function createHookLookup(req, node, routing, auth) {
       offset: options.offset ?? 0,
       refDepth: 0,
     });
-    const readable = (result.objects || []).filter((object) => canRead(permissionUser(req), object, collection));
-    return auth.redactObjects(database, collection, node.materializeReads(database, collection, readable));
+    const readable = await expandObjectsForRead({ req, node, routing, database, collection, objects: result.objects, refDepth: 0 });
+    return auth.redactObjects(database, collection, readable);
   };
   return Object.freeze({
     find,
@@ -1001,6 +1018,7 @@ async function executeCollectionQuery(req, { node, auth, routing, query }) {
   if (access.denied) return { body: [], path: "permission-denied" };
   const securedCriteria = access.query;
   const options = queryOptions(req, controls);
+  if (req.templateSource) options.writerRead = true;
   if (controls.$aggregate !== undefined) {
     if (controls.$vector !== undefined) {
       throw httpError(400, "$aggregate and $vector are mutually exclusive");
@@ -1687,6 +1705,7 @@ async function findReferenceAwarePairs({ req, node, routing, database, collectio
   const { expansionDepth } = referenceReadPlan(criteria, options);
   const fetchOptions = {
     refDepth: 0,
+    ...(options.writerRead ? { writerRead: true } : {}),
     ...(typeof options.includeId === "function" ? { includeId: options.includeId } : {}),
   };
   const result = await routing.find(req, database, collection, baseCriteriaForReferenceQuery(criteria), fetchOptions);
@@ -1707,19 +1726,19 @@ async function findReferenceAwarePairs({ req, node, routing, database, collectio
   };
 }
 
-async function expandObjectForRead({ req, node, routing, database, object, refDepth }) {
+async function expandObjectForRead({ req, node, routing, database, collection = req.params.collection, object, refDepth }) {
   if (!object) return object;
-  const collection = req.params.collection;
-  const effective = routing.isForwarded(req)
+  const materialized = routing.isForwarded(req) || req.templateSource
     ? object
-    : node.materializeRead(database, collection, object);
+    : materializeObject(req, node, routing, database, collection, object);
+  const effective = materialized?.then ? await materialized : materialized;
   const depth = normalizeRefDepth(refDepth, 1);
   const prepared = prepareReferenceValue(effective);
   if (depth <= 0 || !prepared.hasReference) return prepared.value;
   return expandReferences(prepared.value, {
     database,
     depth,
-    getObject: createReferenceResolver({ req, node, routing, effective: !routing.isForwarded(req) }),
+    getObject: createReferenceResolver({ req, node, routing, effective: !routing.isForwarded(req) && !req.templateSource }),
   });
 }
 
@@ -1727,7 +1746,7 @@ async function expandObjectsForRead({ req, node, routing, database, collection, 
   const out = [];
   for (const object of objects || []) {
     if (collection && !canRead(permissionUser(req), object, collection)) continue;
-    out.push(await expandObjectForRead({ req, node, routing, database, object, refDepth }));
+    out.push(await expandObjectForRead({ req, node, routing, database, collection, object, refDepth }));
   }
   return out;
 }
@@ -1756,22 +1775,122 @@ async function resolveReferencedObject({ req, node, routing, database, collectio
     throw httpError(403, "token database does not match referenced database");
   }
   const shard = routing.shardForObject(database, collection, id);
-  if (routing.ownsShard(shard)) {
+  if (req.templateSource ? node.canWriteShard(shard) : routing.ownsShard(shard)) {
     const object = node.get(database, collection, id, { refDepth: 0 }) || null;
     if (object) assertReadAllowed(req, object, collection);
-    return object && effective ? node.materializeRead(database, collection, object) : object;
+    return object && effective ? materializeObject(req, node, routing, database, collection, object) : object;
   }
 
   const remote = await routing.forwardToObject(req.cas ? routing.subrequest(req) : req, database, collection, id, objectPath(database, collection, id), {
     method: "GET",
     query: refDepthQuery(0),
+    writerRead: Boolean(req.templateSource),
     retryStatuses: [404, 409, 503],
   });
   if (remote.status === 404) return null;
   if (!ok(remote.status)) throw remoteHttpError(remote, `reference lookup failed for ${database}/${collection}/${id}`);
   const object = remote.body ? stripReferenceObjects(remote.body) : null;
   if (object) assertReadAllowed(req, object, collection);
-  return object && effective ? node.materializeRead(database, collection, object) : object;
+  return object && effective ? materializeObject(req, node, routing, database, collection, object) : object;
+}
+
+function templateResolver(req, node, routing) {
+  req = req.operationResponse?.req || req;
+  if (req[TEMPLATE_RESOLVER]) return req[TEMPLATE_RESOLVER];
+  const limits = req.templateLimits || DEFAULT_IMPORT_CONFIG;
+  return req[TEMPLATE_RESOLVER] = new TemplateResolver({
+    node, signal: requestAbortSignal(req, req.operationResponse), maxObjects: limits.maxBulkObjects, maxBytes: limits.maxBulkBytes,
+    find: (database, collection, query, budget) => findTemplates(req, node, routing, database, collection, query, budget),
+  });
+}
+
+async function* findTemplates(req, node, routing, database, collection, query, budget) {
+  if (!node.db.getCollection(database, collection)) throw httpError(503, `template collection not found: ${collection}`);
+  const access = readCriteriaForRequest(req, {}, collection);
+  if (access.denied) throw permissionError("read templates", collection);
+  const source = routing.subrequest(req);
+  source.params = { database, collection };
+  source.query = new URLSearchParams({ "$refDepth": "0" });
+  source.templateSource = true;
+  source.auth = req.auth;
+  const { controls } = splitQueryControls(query);
+  const explicitPage = ["$limit", "$pageSize", "$page", "$skip", "$offset", "$vector"].some((key) => controls[key] !== undefined);
+  let offset = 0;
+  do {
+    source.operationSignal?.throwIfAborted();
+    source.responseBudget = { remaining: Math.max(1, budget.maxBytes - budget.sourceBytes) };
+    if (!explicitPage) {
+      source.query.set("limit", String(Math.min(MAX_QUERY_PAGE_SIZE, budget.maxObjects - budget.objects + 1)));
+      source.query.set("offset", String(offset));
+    }
+    const result = await executeCollectionQuery(source, { node, routing, query });
+    if (!result.objectRows) throw httpError(400, "template queries must return objects");
+    const rows = result.body || [];
+    for (const object of rows) {
+      if (canRead(permissionUser(req), object, collection)) yield object;
+    }
+    if (explicitPage || rows.length < Number(source.query.get("limit"))) break;
+    offset += rows.length;
+  } while (true);
+}
+
+function materializeObject(req, node, routing, database, collection, object) {
+  const context = req[TEMPLATE_RESOLVER];
+  if (context?.plans.has(`${database}\0${collection}`) || node.db.getCollection(database, collection)?.templateRules.length) {
+    return templateResolver(req, node, routing).apply(database, collection, object);
+  }
+  return node.materializeRead(database, collection, object);
+}
+
+async function prepareTemplateWrite(req, node, routing, input) {
+  const database = req.params.database, collection = req.params.collection;
+  let objects = input.objects || [];
+  if (input.patches) {
+    const patches = new Map(input.patches.map((patch) => [String(patch._id), patch]));
+    const remoteIds = [], shards = new Set();
+    const target = node.db.getCollection(database, collection);
+    const patched = (object) => {
+      const { _id, ...patch } = patches.get(object._id);
+      return { ...applyPatchToObject(object, patch, { preview: true }), _id: object._id };
+    };
+    objects = [];
+    for (const id of patches.keys()) {
+      const shard = routing.shardForObject(database, collection, id);
+      if (!node.canWriteShard(shard)) { remoteIds.push(id); shards.add(shard); continue; }
+      const object = node.has(database, collection, id) ? target?.readForQuery(id) : null;
+      if (object && canRead(permissionUser(req), object, collection)) objects.push(patched(object));
+    }
+    if (remoteIds.length) {
+      const access = readCriteriaForRequest(req, { _id: { $in: remoteIds } });
+      if (!access.denied) {
+        const rows = await routing.find(routing.subrequest(req), database, collection, access.query,
+          { limit: remoteIds.length, refDepth: 0, writerRead: true, shards });
+        for (const object of rows.objects || []) objects.push(patched(object));
+      }
+    }
+  }
+  const depth = refDepthParam(req);
+  const prospective = depth > 0 ? new Map(objects.map((object) => [String(object._id), object])) : null;
+  const visit = async (object, db, coll, remaining, seen = new Set()) => {
+    if (!canRead(permissionUser(req), object, coll)) return;
+    const target = node.db.getCollection(db, coll);
+    const effective = target?.templateRules.length
+      ? await templateResolver(req, node, routing).preview(db, coll, object, remaining > 0)
+      : remaining > 0 ? previewStructure(object, target?.structurePlan) : object;
+    for (const target of remaining > 0 ? referenceTargets(effective, db) : []) {
+      if (req.auth && !canAccessDatabase(req.auth.claims, target.database)) throw httpError(403, "token database does not match referenced database");
+      const key = `${target.database}\0${target.collection}\0${target.id}`;
+      if (seen.has(key)) continue;
+      const related = (target.database === database && target.collection === collection ? prospective.get(target.id) : null)
+        || await resolveReferencedObject({ req, node, routing, ...target });
+      if (related) {
+        assertReadAllowed(req, related, target.collection);
+        await visit(related, target.database, target.collection, remaining - 1, new Set([...seen, key]));
+      }
+    }
+  };
+  for (const object of objects) await visit(object, database, collection, depth);
+  if (req[TEMPLATE_RESOLVER]) req[TEMPLATE_RESOLVER].appliedBytes = 0;
 }
 
 function permissionUser(req) {
@@ -2297,15 +2416,22 @@ function normalizeQueryPath(path) {
   return value.length ? value : null;
 }
 
-function secureRoute(auth, lifecycle, routing, node) {
+function secureRoute(auth, lifecycle, routing, node, templateLimits) {
   return (handler, cas = false) => async (req, res) => {
     const result = auth.authenticateRequest(req);
     if (!result.ok) return json(res, result.status, { error: result.error, code: result.code, operationStarted: false });
     req.cas = objectCasRequest(req, node, cas);
+    req.templateLimits = templateLimits;
+    req.operationResponse = res;
     if (req.cas) res.setHeader("cache-control", "no-store");
     if (req.method !== "GET") requestAbortSignal(req, res);
     res.operationStarted = true;
-    return lifecycle.runRequest(req, routing.isForwarded(req), () => handler(req, res));
+    try {
+      return await lifecycle.runRequest(req, routing.isForwarded(req), () => handler(req, res));
+    } finally {
+      delete req[TEMPLATE_RESOLVER];
+      delete req.operationResponse;
+    }
   };
 }
 

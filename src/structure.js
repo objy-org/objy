@@ -60,7 +60,65 @@ export function compileStructure(structure = []) {
   }));
 }
 
-export function materializeStructure(object, plan) {
+export function normalizeTemplates(value) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new TypeError("collection meta templates must be an array");
+  return value.map((entry, index) => {
+    const label = `collection meta templates[${index}]`;
+    if (!isPlainObject(entry)) throw new TypeError(`${label} must be a plain object`);
+    if (Object.keys(entry).some((key) => key !== "when" && key !== "merge")) {
+      throw new TypeError(`${label} supports only when and merge`);
+    }
+    const when = entry.when === undefined ? {} : entry.when;
+    const merge = entry.merge;
+    if (!isPlainObject(when)) throw new TypeError(`${label}.when must be a plain object`);
+    if (!isPlainObject(merge)) throw new TypeError(`${label}.merge must be a plain object`);
+    if (Object.keys(merge).some((key) => key !== "collection" && key !== "query")) {
+      throw new TypeError(`${label}.merge supports only collection and query`);
+    }
+    if (typeof merge.collection !== "string" || !merge.collection.trim()) throw new TypeError(`${label}.merge.collection is required`);
+    if (!isPlainObject(merge.query)) throw new TypeError(`${label}.merge.query must be a plain object`);
+    assertConditionValue(when, `${label}.when`);
+    assertJsonValue(merge.query, `${label}.merge.query`, (key, path) => {
+      if (UNSAFE_KEYS.has(key)) throw new TypeError(`${path} contains an unsafe key`);
+      if (key === "$aggregate") throw new TypeError(`${label}.merge.query must return objects, not aggregates`);
+    });
+    return { when: cloneJsonValue(when), merge: { collection: merge.collection, query: cloneJsonValue(merge.query) } };
+  });
+}
+
+export function compileTemplateDefinitions(templates = []) {
+  return templates.map(({ when, merge }) => ({ ...merge, matches: (object) => matchesQuery(object, when) }));
+}
+
+export function compileTemplateValues(object) {
+  const apply = Object.fromEntries(Object.entries(object).filter(([key]) => !RESERVED_ROOTS.has(key) && key !== "_score"));
+  assertApplyValue(apply, 0, []);
+  return flattenApplyValue(apply);
+}
+
+export function materializeStructure(object, plan, beforeSet) {
+  if (!plan?.length) return object;
+  visitStructureDefaults(object, plan, (entry) => {
+    beforeSet?.(entry);
+    setVirtualValue(object, entry.path, cloneJsonValue(entry.value));
+  });
+  return object;
+}
+
+export function previewStructure(object, plan, beforeSet) {
+  if (!plan?.length) return object;
+  let preview = object, owned;
+  visitStructureDefaults(object, plan, (entry) => {
+    beforeSet?.(entry);
+    if (!owned) { preview = { ...object }; owned = new WeakSet([preview]); }
+    // Share untouched data; only branches receiving defaults need private containers.
+    setVirtualValue(preview, entry.path, entry.value, owned);
+  });
+  return preview;
+}
+
+export function visitStructureDefaults(object, plan, visit) {
   if (!plan || !isPlainObject(object)) return object;
   const matching = [];
   for (const rule of plan) if (rule.matches(object)) matching.push(rule);
@@ -72,10 +130,11 @@ export function materializeStructure(object, plan) {
   }
   for (const rule of matching) {
     for (const entry of rule.values) {
-      if (!physicalValues.has(entry)) setVirtualValue(object, entry.path, cloneJsonValue(entry.value));
+      if (!physicalValues.has(entry)) {
+        visit(entry);
+      }
     }
   }
-  return object;
 }
 
 function flattenApplyValue(value, path = [], out = []) {
@@ -99,10 +158,12 @@ function hasPhysicalValue(object, path) {
   return true;
 }
 
-function setVirtualValue(object, path, value) {
+function setVirtualValue(object, path, value, owned) {
   let current = object;
   for (const key of path.slice(0, -1)) {
     if (!isPlainObject(current[key])) current[key] = {};
+    else if (owned && !owned.has(current[key])) current[key] = { ...current[key] };
+    owned?.add(current[key]);
     current = current[key];
   }
   current[path[path.length - 1]] = value;

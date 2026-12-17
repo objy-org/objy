@@ -28,3 +28,12 @@ Postponed at the user's request; do not implement without approval:
 Postponed at the user's request on 2026-11-25; do not implement without approval:
 
 - P2: Cancel an HTTP replication pull on every unsuccessful exit, including engine-level rejection before stream consumption. Reproduced with regressed sequence and unknown catch-up origin: the response stays open until timeout. Add regression coverage for immediate cancellation without changing cursor or acknowledgement safety.
+
+## Deferred Collection Schema
+
+Postponed at the user's request on 2026-12-11. Proposal only; do not implement without approval:
+
+- Consider optional `meta.schema` alongside the existing conditional virtual defaults in `meta.structure`, without changing object bodies or API contracts.
+- Proposed field information: `type`, `required`, `unique`, `min`, `enum`, `label`, and `description`. Store definitions once per collection; keep undeclared fields dynamic and avoid automatic type conversion.
+- Distinguish descriptive metadata for clients/UI from enforced write constraints. Define how constraints interact with physical values and virtual defaults before implementation.
+- Enforced uniqueness must account for concurrent writes and all shards; a local index alone is insufficient. Evaluate coordination, latency, and memory costs separately.

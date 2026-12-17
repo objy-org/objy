@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { pipeline } from "node:stream/promises";
 import { DEFAULT_FILE_PREFIX } from "./config.js";
 import { createObjectId } from "./object-id.js";
 import { createObjectStorage } from "./object-storage.js";
@@ -192,8 +193,7 @@ export async function writeBlobResponse(res, blob, fallbackContentType = "applic
     res.end(blob.body);
     return;
   }
-  for await (const chunk of blob.body) res.write(chunk);
-  res.end();
+  await pipeline(blob.body, res);
 }
 
 async function readRawBody(req, maxBytes, assertCanBuffer = null) {

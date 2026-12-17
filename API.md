@@ -252,6 +252,7 @@ These built-in keys change runtime behavior:
 | `columns` | RID-addressed typed values for compact storage and numeric aggregation. |
 | `tiering` | Compressed-memory offloading for selected cold object fields. |
 | `structure` | Conditional virtual values applied only to returned objects. |
+| `templates` | Query ordinary objects as read defaults, optionally for selected target objects. |
 | `hooks` | Names and activation settings for server-registered object middleware. |
 
 ```json
@@ -289,6 +290,66 @@ Hooks reference server-registered code. `use` selects registered operations; opt
 Index, column, and tiering changes schedule bounded background work; responses accept settings, not completed conversion. Reads/writes remain available. Hook changes only invalidate the cached plan.
 
 Removing columns moves values back into objects before release. Migration preserves reads but costs time and temporary memory. Compression preserves arrays, including nested array paths. See [meta concepts](DB.md#collection-meta).
+
+#### Object Templates
+
+Store templates as ordinary objects in any collection in the same database. Bind them separately from `structure`:
+
+**Request**
+
+```http
+POST {URL}/api/{db}/templates/object
+
+{ "_id": "asset-base", "kind": "asset", "currency": "EUR", "settings": { "managed": true } }
+```
+
+**Example Response** `201`
+
+```json
+{ "_id": "asset-base", "kind": "asset", "currency": "EUR", "settings": { "managed": true } }
+```
+
+**Request**
+
+```http
+PUT {URL}/api/{db}/{collection}/meta
+
+{
+  "templates": [
+    {
+      "when": { "type": "asset" },
+      "merge": {
+        "collection": "templates",
+        "query": { "kind": "asset", "$sort": { "_id": "asc" } }
+      }
+    }
+  ]
+}
+```
+
+**Example Response** `200`
+
+```json
+{
+  "indexes": [],
+  "columns": [],
+  "templates": [{
+    "when": { "type": "asset" },
+    "merge": {
+      "collection": "templates",
+      "query": { "kind": "asset", "$sort": { "_id": "asc" } }
+    }
+  }]
+}
+```
+
+`when` selects physical target objects; omitted or `{}` matches all. `merge.collection` names the source collection in the same database. `merge.query` is required (`{}` selects all) and uses the normal query engine, including indexes, sorting and explicit paging. It must return objects, not aggregates. Without explicit paging, all matches are consumed within the operation budget, not just the first page. Source objects are read without their own defaults, hooks, or expanded references.
+
+Rules run in array order; template objects follow query order (default `_id`). Later defaults win, then inline `structure`, then physical values. Explicit `null`, arrays, and scalar parent values remain untouched. Source `_id`, `_score`, and reserved identity/auth/file/vector fields are not inherited. Template payloads have no special wrapper.
+
+Only returned object views change, including CRUD object responses and expanded references. Virtual fields remain non-queryable. No template defaults are persisted or indexed. Sources require normal read permission, are fetched once per distinct query per request when needed, and are not cached across requests. Primary mode reads sources from their writers; multiwriter mode retains replica consistency, not a cross-shard snapshot.
+
+Missing sources fail with `503`, missing source read permission with `403`; configured bulk object/byte budgets also bound template loading and added defaults (`413`). Full create/update responses preflight template dependencies before writing. This is not a transaction: concurrent changes or a later response failure do not roll back committed writes. Minimal bulk and NDJSON writes, counts and aggregates do not load templates. Existing partial-bulk semantics are unchanged. Each matching remote source adds a query round trip; keep templates and their selected result sets small.
 
 ### List Collections
 

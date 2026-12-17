@@ -90,7 +90,9 @@ export class ShardRequestRouter {
       return this.findLocalShard(database, collection, criteria, options, targetShard);
     }
 
-    const targets = this.queryTargets(database, collection);
+    let targets = this.queryTargets(database, collection, { write: options.writerRead });
+    if (options.shards) targets = targets.filter((target) => options.shards.has(target.shard));
+    if (!targets.length) return { objects: [], count: countIfNeeded(options, () => 0), path: "scan" };
     if (targets.length === 1 && targets[0].local && targets[0].shard === null) {
       return this.findLocalShard(database, collection, criteria, options, null);
     }
@@ -105,7 +107,7 @@ export class ShardRequestRouter {
     const localShards = targets.filter((target) => target.local).map((target) => target.shard).filter(Boolean);
     const remoteResults = await remoteAfterLocalWork(this.forwardRemoteTargets(targets, (target) => (
       this._findRemoteShard(req, target.shard, database, collection, criteria, shardOptions)
-    )), () => {
+    ), req.templateSource ? 4 : undefined), () => {
       if (localShards.length) {
         const local = this.findLocalShards(database, collection, criteria, shardOptions, localShards);
         if (options.includeCount) count += local.count;
@@ -140,6 +142,7 @@ export class ShardRequestRouter {
         method: "GET",
         query: queryForFind(criteria, { ...options, refDepth: 0, limit: batchLimit, offset: (options.offset || 0) + objects.length }),
         retryStatuses: [409, 503, 504],
+        writerRead: options.writerRead,
       });
       if (!ok(remote.status)) return remote;
       const rows = responseObjects(remote.body);
@@ -254,7 +257,7 @@ export class ShardRequestRouter {
       );
     }
 
-    const targets = this.queryTargets(database, collection);
+    const targets = this.queryTargets(database, collection, { write: options.writerRead });
     if (targets.length === 1 && targets[0].local && targets[0].shard === null) {
       return finalizeVectorRows(
         this.vectorSearchLocalShard(database, collection, criteria, vector, null, options),
@@ -278,9 +281,10 @@ export class ShardRequestRouter {
         method: "POST",
         body: queryForVectorSearch(criteria, vector, options),
         readOnly: true,
+        writerRead: options.writerRead,
         retryStatuses: [409, 503, 504],
       })
-    )), () => {
+    ), req.templateSource ? 4 : undefined), () => {
       if (localShards.length) {
         all.push(...this.vectorSearchLocalShards(database, collection, criteria, vector, localShards, options));
       }
@@ -371,10 +375,20 @@ export class ShardRequestRouter {
     return this.forwardToShardRaw(req, shard, path, options);
   }
 
-  async forwardRemoteTargets(targets, forward) {
-    return Promise.all(targets
-      .filter((target) => !target.local)
-      .map(async (target) => ({ target, remote: await forward(target) })));
+  async forwardRemoteTargets(targets, forward, concurrency = Infinity) {
+    const remote = targets.filter((target) => !target.local);
+    if (remote.length <= concurrency) return Promise.all(remote.map(async (target) => ({ target, remote: await forward(target) })));
+    const results = new Array(remote.length);
+    let cursor = 0;
+    const runners = await Promise.allSettled(Array.from({ length: concurrency }, async () => {
+      while (cursor < remote.length) {
+        const index = cursor++, target = remote[index];
+        results[index] = { target, remote: await forward(target) };
+      }
+    }));
+    const failed = runners.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
+    return results;
   }
 
   async forwardToShard(req, shard, path, {
@@ -383,9 +397,10 @@ export class ShardRequestRouter {
     query,
     retryStatuses = [409, 502, 503, 504],
     readOnly = method === "GET",
+    writerRead = Boolean(req.templateSource),
     timeoutMs,
   } = {}) {
-    const peers = this.node.routingPeersForShard(shard, { write: !readOnly || Boolean(req.cas) });
+    const peers = this.node.routingPeersForShard(shard, { write: writerRead || !readOnly || Boolean(req.cas) });
     if (!peers.length) throw httpError(503, `no remote peer available for shard ${shard}`);
 
     let last = null;
@@ -516,13 +531,14 @@ export class ShardRequestRouter {
     Object.assign(headers, this.node.migration?.headers());
     if (adminApply) headers[ADMIN_APPLY_HEADER] = "1";
     return this._withForwardTimeout(req, timeoutMs, async (signal) => {
+      if (req.responseBudget?.remaining <= 0) throw httpError(413, "forwarded response exceeds the operation byte budget");
       const response = await fetch(`${peer.url}${path}${suffix}`, {
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal,
       });
-      const text = await response.text();
+      const text = await readForwardedText(response, req.responseBudget);
       return {
         status: response.status,
         body: text ? JSON.parse(text) : null,
@@ -712,6 +728,7 @@ function shardFetchOptions(options = {}) {
     ...(limit !== undefined ? { limit: offset + limit } : {}),
     offset: 0,
     ...(options.includeCount ? { includeCount: true } : {}),
+    ...(options.writerRead ? { writerRead: true } : {}),
   };
 }
 
@@ -793,6 +810,17 @@ function responseQueryPath(response = {}) {
 
 function responseCount(body, fallback) {
   return Number.isFinite(body?.count) ? body.count : fallback;
+}
+
+async function readForwardedText(response, budget) {
+  if (!budget) return response.text();
+  const chunks = [];
+  for await (const chunk of response.body || []) {
+    budget.remaining -= chunk.byteLength;
+    if (budget.remaining < 0) throw httpError(413, "forwarded response exceeds the operation byte budget");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 function positiveInt(value, fallback) {

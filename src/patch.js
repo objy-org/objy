@@ -2,18 +2,19 @@ import { setValuePath, unsetValuePath, valuePathParts } from "./value-path.js";
 
 const PROTECTED_ROOTS = new Set(["_id"]);
 
-export function applyPatchToObject(current, patch) {
+export function applyPatchToObject(current, patch, { preview = false } = {}) {
   if (!isPlainObject(patch)) throw new TypeError("patch body must be a plain object");
   assertSupportedPatchKeys(patch);
 
-  let next = clonePatchValue(current || {});
+  // Read-only previews share untouched branches; write preparation remains detached.
+  let next = preview ? { ...(current || {}) } : clonePatchValue(current || {});
   delete next._id;
 
   const set = patch.$set ?? {};
   if (!isPlainObject(set)) throw new TypeError("$set must be a plain object when provided");
   for (const [path, value] of Object.entries(set)) {
     assertPatchPath(path, `$set.${path}`);
-    next = setValuePath(next, path, clonePatchValue(value));
+    next = setValuePath(next, path, preview ? value : clonePatchValue(value));
   }
 
   for (const path of unsetPaths(patch.$unset)) {

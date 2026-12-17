@@ -23,6 +23,12 @@ export function referenceTarget(ref, fallbackDatabase) {
   };
 }
 
+export function* referenceTargets(value, database) {
+  if (!value || typeof value !== "object") return;
+  if (isReference(value)) { yield referenceTarget(value, database); return; }
+  for (const key in value) if (Object.hasOwn(value, key)) yield* referenceTargets(value[key], database);
+}
+
 export function normalizeRefDepth(value, fallback = 1) {
   if (value === undefined || value === null || value === "") return fallback;
   const n = Number(value);

@@ -542,17 +542,20 @@ test("WAL-only restored writers expose a durable catch-up floor instead of silen
   assert.equal(nodes[1].node.get("test", "items", "wal-only").value, 100);
 });
 
-test("migration preserves hooks, references, virtual structure, vectors, files and public NDJSON CRUD", async (t) => {
+test("migration preserves hooks, references, virtual structure/templates, vectors, files and public NDJSON CRUD", async (t) => {
   let calls = 0;
   const hooks = createObjectHookRegistry().register("audit", { operations: ["create", "update", "delete"],
     handler: async (_context, next) => { calls++; return next(); } });
   const { nodes, storage, desired } = await clusterFixture(t, { hooks });
   for (const state of nodes.slice(0, 2)) {
     state.node.createCollection("test", "owners");
+    state.node.createCollection("test", "templates");
     state.node.setCollectionMeta("test", "items", { indexes: ["kind"], columns: ["score"],
+      templates: [{ merge: { collection: "templates", query: {} } }],
       hooks: { use: ["audit"] }, structure: [{ condition: {}, apply: { virtual: "not-stored" } }],
       tiering: { mode: "compressedMemory", keep: ["kind", "score"], minBytes: 1 } });
   }
+  await request(nodes[0], "POST", "/api/test/templates/object", { _id: "view", fromTemplate: "not-stored" });
   await request(nodes[0], "POST", "/api/test/owners/object", { _id: "owner", region: "west" });
   const rows = Array.from({ length: 150 }, (_, i) => ({ _id: `feature-${i}`, kind: i % 3, score: i,
     text: "compress-this-".repeat(100), _vec: i === 0 ? [1, 0, 0] : [0, 1, i / 150],
@@ -577,12 +580,14 @@ test("migration preserves hooks, references, virtual structure, vectors, files a
   assert.equal(query.status, 200);
   assert.equal(query.body.length, rows.length);
   assert.equal(query.body[0].virtual, "not-stored");
+  assert.equal(query.body[0].fromTemplate, "not-stored");
   assert.equal(query.body[0].owner.object.region, "west");
   for (const state of nodes) {
     await state.node.awaitIndexes("test", "items");
     await state.node.awaitVectorIndexes();
     for (const row of state.node.db.collectionSnapshotObjects("test", "items")) {
       assert.equal(row.value?.virtual, undefined);
+      assert.equal(row.value?.fromTemplate, undefined);
       assert.equal(row.value?.owner?.object, undefined);
     }
   }

@@ -5,6 +5,7 @@ import { CRDTNode } from "../src/crdt.js";
 import { MemoryObjectStorage } from "../src/object-storage.js";
 import { PersistenceManager } from "../src/persistence.js";
 import { startServer } from "../src/server.js";
+import { compileStructure, previewStructure } from "../src/structure.js";
 
 const AUTH = {
   jwtSecret: "structure-test-secret",
@@ -32,6 +33,16 @@ const STRUCTURE = [
     apply: { matchedVirtualCondition: true },
   },
 ];
+
+test("structure previews allocate only when a virtual value is applied", () => {
+  const object = Object.freeze({ _id: "item", active: false, settings: Object.freeze({ physical: true }) });
+  assert.equal(previewStructure(object, compileStructure([{ condition: { active: true }, apply: { label: "view" } }])), object);
+  assert.equal(previewStructure(object, compileStructure([{ apply: { active: true } }])), object);
+  const preview = previewStructure(object, compileStructure([{ apply: { settings: { virtual: true } } }]));
+  assert.notEqual(preview, object);
+  assert.deepEqual(preview.settings, { physical: true, virtual: true });
+  assert.deepEqual(object.settings, { physical: true });
+});
 
 test("conditional structure materializes read copies without changing physical data", () => {
   const node = new CRDTNode({ id: "structure-unit" });
